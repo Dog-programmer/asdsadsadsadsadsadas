@@ -1,25 +1,19 @@
 name: "بک‌آپ کامل سایت (نسخه 1.0)"
 
-env:
-  # ===================================================================
-  # 👇 آدرس سایت مورد نظر را فقط در این خط وارد کنید:
-  TARGET_URL: "https://www.iranintl.com/"
-  # ===================================================================
-
 on:
   workflow_dispatch:
     inputs:
-      custom_url:
-        description: "آدرس موقت سایت (اختیاری - خالی بماند از آدرس اصلی فایل استفاده می‌شود)"
-        required: false
-        default: ""
+      target_url:
+        description: "🌐 آدرس سایت را وارد کنید (مثال: https://www.iranintl.com/)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   offline-backup:
-    name: "اجرای بک‌آپ نسخه 1.0"
+    name: "اجرای موتور بک‌آپ سریع (نسخه 1.0)"
     runs-on: ubuntu-latest
     # حداکثر زمان امنیتی ۵ ساعت (به محض اتمام کار، سریع خاموش می‌شود)
     timeout-minutes: 300
@@ -33,16 +27,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: "📦 مرحله ۳: نصب کتابخانه‌ها و مرورگر کروم"
+      - name: "📦 مرحله ۳: نصب کتابخانه‌ها و مرورگر Google Chrome"
         run: |
-          echo "⏳ در حال نصب کتابخانه‌های پایتون و مرورگر Chromium..."
+          echo "⏳ در حال نصب کتابخانه‌های پایتون و موتور Google Chrome..."
           pip install --quiet playwright jdatetime beautifulsoup4 tzdata
-          playwright install --with-deps chromium
-          echo "✅ نصب مرورگر و پیش‌نیازها با موفقیت تمام شد."
+          playwright install --with-deps chrome || playwright install --with-deps chromium
+          echo "✅ نصب موتور Google Chrome با موفقیت انجام شد."
 
-      - name: "🌐 مرحله ۴: اجرای ربات بک‌آپ‌گیر آفلاین (نسخه 1.0)"
+      - name: "⚡ مرحله ۴: اجرای موتور سریع بک‌آپ آفلاین (نسخه 1.0)"
         env:
-          ACTIVE_URL: ${{ github.event.inputs.custom_url || env.TARGET_URL }}
+          ACTIVE_URL: ${{ github.event.inputs.target_url }}
           PYTHONUNBUFFERED: "1"
         run: |
           python -u - << 'PYTHON_EOF'
@@ -50,6 +44,7 @@ jobs:
           import re
           import sys
           import html
+          import asyncio
           import zipfile
           from pathlib import Path
           from urllib.parse import urljoin, urlparse, quote
@@ -58,12 +53,14 @@ jobs:
 
           import jdatetime
           from bs4 import BeautifulSoup
-          from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+          from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
           VERSION = "1.0"
+          MAX_CONCURRENT_PAGES = 4
           TARGET_URL = os.environ.get("ACTIVE_URL", "").strip()
+
           if not TARGET_URL:
-              print("❌ خطا: آدرس سایت (TARGET_URL) خالی است!")
+              print("❌ خطا: هیچ آدرسی وارد نشده است!")
               sys.exit(1)
 
           if not TARGET_URL.startswith(("http://", "https://")):
@@ -83,9 +80,9 @@ jobs:
           articles_dir.mkdir(parents=True, exist_ok=True)
 
           print("============================================================")
-          print(f"🚀 شروع عملیات بک‌آپ کامل آفلاین | نسخه {VERSION}")
+          print(f"⚡ شروع موتور بک‌آپ سریع و هوشمند | نسخه {VERSION}")
           print(f"🌐 سایت هدف: {TARGET_URL}")
-          print(f"📅 تاریخ شمسی اجرا: {shamsi_readable}")
+          print(f"📅 تاریخ شمسی: {shamsi_readable}")
           print("============================================================")
 
           def normalize_netloc(netloc: str) -> str:
@@ -98,154 +95,274 @@ jobs:
                   cleaned = "news_article"
               return cleaned[:max_len].rstrip("._ ")
 
-          def dismiss_popups_and_cookies(page) -> None:
-              """بستن بنرهای کوکی و پاپ‌آپ‌های تبلیغاتی رایج"""
-              selectors = [
-                  "#onetrust-accept-btn-handler",
-                  "button#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
-                  "button[aria-label*='Accept' i]",
-                  "button[aria-label*='Close' i]",
-                  "button[aria-label*='بستن']",
+          async def dismiss_popups_and_cookies(page) -> None:
+              """کلیک روی پذیرفتن همه / بستن کوکی و حذف باکس‌های مزاحم باقی‌مانده"""
+              cookie_selectors = [
+                  "button:has-text('پذیرفتن همه')",
+                  "button:has-text('قبول همه')",
+                  "button:has-text('موافقم')",
+                  "button:has-text('پذیرش')",
+                  "button:has-text('قبول')",
+                  "button:has-text('تایید')",
                   "button:has-text('Accept All')",
                   "button:has-text('Accept all')",
                   "button:has-text('Accept')",
                   "button:has-text('I Agree')",
                   "button:has-text('Allow all')",
                   "button:has-text('Got it')",
-                  "button:has-text('قبول')",
-                  "button:has-text('می‌پذیرم')",
-                  "button:has-text('موافقم')",
-                  "button:has-text('پذیرش')",
-                  "button:has-text('تایید')",
-                  "button:has-text('بستن')",
+                  "#onetrust-accept-btn-handler",
+                  "button#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+                  "button[aria-label*='Accept' i]",
+                  "button[aria-label*='Close' i]",
+                  "button[aria-label*='بستن']",
                   "[class*='cookie'] button",
                   "[id*='cookie'] button",
                   "[class*='consent'] button",
                   "[class*='modal'] button[class*='close' i]",
-                  "[class*='popup'] button[class*='close' i]",
               ]
-              for sel in selectors:
+              for sel in cookie_selectors:
                   try:
                       loc = page.locator(sel).first
-                      if loc.is_visible(timeout=400):
-                          loc.click(timeout=1200)
-                          page.wait_for_timeout(300)
+                      if await loc.is_visible(timeout=250):
+                          await loc.click(timeout=1000)
+                          await page.wait_for_timeout(250)
                   except Exception:
                       pass
 
+              # پاک‌سازی قطعی هر بنر کوکی یا پاپ‌آپ چسبیده که هنوز روی صفحه مانده باشد
               try:
-                  page.evaluate("""
+                  await page.evaluate("""
                       () => {
-                          document.documentElement.style.colorScheme = 'dark';
-                          const killSelectors = [
-                              '[id*="onetrust"]', '[class*="cookie-banner"]',
-                              '[class*="fc-consent"]', '.tp-modal', '.tp-backdrop'
-                          ];
-                          killSelectors.forEach(s => {
-                              document.querySelectorAll(s).forEach(el => el.remove());
-                          });
-                      }
-                  """)
-              except Exception:
-                  pass
-
-          def scroll_full_page(page) -> None:
-              """اسکرول تدریجی صفحه برای لود کامل تصاویر و مطالب"""
-              try:
-                  page.evaluate("""
-                      async () => {
-                          await new Promise((resolve) => {
-                              let totalHeight = 0;
-                              const distance = 500;
-                              let steps = 0;
-                              const timer = setInterval(() => {
-                                  const scrollHeight = document.body ? document.body.scrollHeight : 0;
-                                  window.scrollBy(0, distance);
-                                  totalHeight += distance;
-                                  steps++;
-                                  if (totalHeight >= scrollHeight || steps > 60) {
-                                      clearInterval(timer);
-                                      window.scrollTo(0, 0);
-                                      resolve();
+                          const cookiePhrases = ['ما از کوکی', 'پذیرفتن همه', 'رد کردن همه', 'uses cookies', 'cookie policy'];
+                          document.querySelectorAll('div, section, aside, dialog').forEach(el => {
+                              const style = window.getComputedStyle(el);
+                              if (style.position === 'fixed' || style.position === 'sticky' || el.getAttribute('role') === 'dialog') {
+                                  const txt = (el.innerText || '').toLowerCase();
+                                  const cls = (el.className || '').toString().toLowerCase();
+                                  const id = (el.id || '').toLowerCase();
+                                  if (
+                                      cookiePhrases.some(p => txt.includes(p)) ||
+                                      cls.includes('cookie') || cls.includes('consent') ||
+                                      id.includes('cookie') || id.includes('onetrust')
+                                  ) {
+                                      if (txt.length < 700) {
+                                          el.remove();
+                                      }
                                   }
-                              }, 180);
+                              }
                           });
                       }
                   """)
-                  page.wait_for_timeout(1200)
               except Exception:
                   pass
 
-          def load_and_capture_mhtml(context, url: str, output_path: Path, is_homepage: bool = False):
-              """باز کردن صفحه در حالت تاریک، حذف تبلیغات، لود کامل و ذخیره به فرمت MHTML"""
-              page = context.new_page()
+          async def activate_dark_mode(page) -> None:
+              """تشخیص و فعال‌سازی خودکار تم تاریک واقعی سایت"""
+              try:
+                  await page.evaluate("document.documentElement.style.colorScheme = 'dark';")
+                  is_light = await page.evaluate("""
+                      () => {
+                          const bg = window.getComputedStyle(document.body).backgroundColor;
+                          const m = bg.match(/\\d+/g);
+                          if (!m || m.length < 3) return false;
+                          const r = Number(m[0]), g = Number(m[1]), b = Number(m[2]);
+                          const a = m.length >= 4 ? Number(m[3]) : 1;
+                          if (a === 0) return false;
+                          return (r > 190 && g > 190 && b > 190);
+                      }
+                  """)
+                  if not is_light:
+                      return
+
+                  dark_selectors = [
+                      "[aria-label*='Switch to dark mode' i]",
+                      "[title*='Switch to dark mode' i]",
+                      "button:has-text('Switch to dark mode')",
+                      "[aria-label*='dark mode' i]",
+                      "[aria-label*='حالت تاریک']",
+                      "[aria-label*='تم تاریک']",
+                      "[aria-label*='شب']",
+                      "[title*='تاریک']",
+                      "button[class*='theme' i]",
+                      "[data-testid*='theme' i]",
+                  ]
+                  for sel in dark_selectors:
+                      try:
+                          btn = page.locator(sel).first
+                          if await btn.is_visible(timeout=300):
+                              await btn.click(timeout=1000)
+                              await page.wait_for_timeout(450)
+                              break
+                      except Exception:
+                          pass
+              except Exception:
+                  pass
+
+          async def expand_show_more_and_scroll(page, max_clicks: int = 12) -> int:
+              """کلیک هوشمند روی دکمه نمایش موارد بیشتر برای لود کامل اخبار زنده + اسکرول سریع"""
+              clicks_done = 0
+              more_selectors = [
+                  "button:has-text('نمایش موارد بیشتر')",
+                  "button:has-text('مشاهده بیشتر')",
+                  "button:has-text('بارگذاری بیشتر')",
+                  "button:has-text('مطالب بیشتر')",
+                  "a:has-text('نمایش موارد بیشتر')",
+                  "button:has-text('Show more')",
+                  "button:has-text('Load more')",
+              ]
+
+              for _ in range(max_clicks):
+                  # اسکرول سریع تا پایین برای ظاهر شدن دکمه موارد بیشتر و لود تصاویر
+                  await page.evaluate("""
+                      async () => {
+                          const step = 750;
+                          let y = 0;
+                          const h = document.body ? document.body.scrollHeight : 0;
+                          while (y < h) {
+                              y += step;
+                              window.scrollTo(0, y);
+                              await new Promise(r => setTimeout(r, 90));
+                          }
+                      }
+                  """)
+                  await page.wait_for_timeout(400)
+
+                  clicked_this_round = False
+                  for sel in more_selectors:
+                      try:
+                          btn = page.locator(sel).last
+                          if await btn.is_visible(timeout=350):
+                              prev_height = await page.evaluate("document.body ? document.body.scrollHeight : 0")
+                              await btn.scroll_into_view_if_needed()
+                              await btn.click(timeout=1500)
+                              clicks_done += 1
+                              clicked_this_round = True
+                              await page.wait_for_timeout(1100)
+                              new_height = await page.evaluate("document.body ? document.body.scrollHeight : 0")
+                              if new_height <= prev_height:
+                                  clicked_this_round = False
+                              break
+                      except Exception:
+                          pass
+
+                  if not clicked_this_round:
+                      break
+
+              # بازگشت به بالا و اطمینان از لود شدن تمام عکس‌های صفحه
+              await page.evaluate("""
+                  async () => {
+                      window.scrollTo(0, 0);
+                      const imgs = Array.from(document.querySelectorAll('img'));
+                      await Promise.all(imgs.slice(0, 80).map(img => {
+                          if (img.complete) return Promise.resolve();
+                          return new Promise(res => {
+                              img.addEventListener('load', res, { once: true });
+                              img.addEventListener('error', res, { once: true });
+                              setTimeout(res, 2000);
+                          });
+                      }));
+                  }
+              """)
+              return clicks_done
+
+          async def load_and_capture_mhtml(context, url: str, output_path: Path, is_homepage: bool = False):
+              page = await context.new_page()
               cdp = None
               html_content = ""
               page_title = ""
+              summary = ""
+              is_live = False
+              expanded_clicks = 0
 
-              def route_handler(route):
+              blocked_hosts = (
+                  "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+                  "googlesyndication.com", "facebook.net", "hotjar.com",
+                  "clarity.ms", "taboola.com", "outbrain.com", "scorecardresearch.com"
+              )
+
+              async def route_handler(route):
                   req = route.request
                   u = req.url.lower()
-                  if req.resource_type == "media" or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm")):
-                      route.abort()
+                  if (
+                      req.resource_type == "media"
+                      or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm"))
+                      or any(bh in u for bh in blocked_hosts)
+                  ):
+                      await route.abort()
                   else:
-                      route.continue_()
+                      await route.continue_()
 
               try:
-                  page.route("**/*", route_handler)
+                  await page.route("**/*", route_handler)
                   try:
-                      page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                  except PlaywrightTimeoutError:
-                      print("   ⚠️ زمان لود اولیه طولانی شد، ادامه با محتوای بارگذاری‌شده...")
-
-                  try:
-                      page.wait_for_load_state("networkidle", timeout=15000)
+                      await page.goto(url, wait_until="domcontentloaded", timeout=35000)
                   except PlaywrightTimeoutError:
                       pass
 
-                  page.wait_for_timeout(1500)
-                  dismiss_popups_and_cookies(page)
-                  scroll_full_page(page)
-                  dismiss_popups_and_cookies(page)
-
                   try:
-                      page.wait_for_load_state("networkidle", timeout=8000)
+                      await page.wait_for_load_state("networkidle", timeout=8000)
                   except PlaywrightTimeoutError:
                       pass
 
-                  page_title = (page.title() or "").strip()
+                  await page.wait_for_timeout(700)
+                  await dismiss_popups_and_cookies(page)
+                  await activate_dark_mode(page)
+
+                  max_more = 12 if is_homepage else 20
+                  expanded_clicks = await expand_show_more_and_scroll(page, max_clicks=max_more)
+
+                  # بررسی مجدد کوکی و تم تاریک بعد از اسکرول
+                  await dismiss_popups_and_cookies(page)
+                  await activate_dark_mode(page)
+
+                  page_title = (await page.title() or "").strip()
+                  meta_info = await page.evaluate("""
+                      () => {
+                          const descEl = document.querySelector('meta[name="description"], meta[property="og:description"]');
+                          let desc = descEl ? (descEl.getAttribute('content') || '') : '';
+                          if (!desc) {
+                              const p = document.querySelector('article p, main p');
+                              if (p) desc = p.innerText || '';
+                          }
+                          const bodyTxt = (document.body ? document.body.innerText : '').slice(0, 1500);
+                          const hasLive = /live|liveblog|پوشش زنده|به‌روزرسانی زنده|خبر زنده/i.test(location.href + ' ' + bodyTxt);
+                          return { desc: desc.trim().slice(0, 180), hasLive };
+                      }
+                  """)
+                  summary = " ".join((meta_info.get("desc") or "").split())
+                  is_live = bool(meta_info.get("hasLive")) or expanded_clicks > 0
+
                   if is_homepage:
-                      html_content = page.content()
+                      html_content = await page.content()
 
-                  cdp = context.new_cdp_session(page)
-                  snapshot = cdp.send("Page.captureSnapshot", {"format": "mhtml"})
+                  cdp = await context.new_cdp_session(page)
+                  snapshot = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
                   mhtml_data = snapshot.get("data", "")
 
                   if not mhtml_data:
                       raise RuntimeError("خروجی MHTML خالی بود.")
 
                   output_path.write_text(mhtml_data, encoding="utf-8")
-                  return True, page_title, html_content
+                  return True, page_title, html_content, summary, is_live, expanded_clicks
               finally:
                   if cdp:
                       try:
-                          cdp.detach()
+                          await cdp.detach()
                       except Exception:
                           pass
                   try:
-                      page.close()
+                      await page.close()
                   except Exception:
                       pass
 
           def extract_homepage_articles(homepage_html: str, base_url: str):
-              """استخراج فقط لینک مقالات و خبرهای موجود در صفحه اصلی"""
               soup = BeautifulSoup(homepage_html, "html.parser")
               root_netloc = normalize_netloc(urlparse(base_url).netloc)
 
               ignore_prefixes = (
                   "/login", "/signin", "/signup", "/register", "/search",
                   "/about", "/contact", "/privacy", "/terms", "/cookies",
-                  "/live", "/tv", "/radio", "/programs", "/schedule",
+                  "/tv", "/radio", "/programs", "/schedule",
                   "/tag/", "/tags/", "/category/", "/author/", "/en", "/ar"
               )
               ignore_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".mp4", ".mp3", ".zip")
@@ -280,14 +397,18 @@ jobs:
                       continue
 
                   text = " ".join(a.get_text(" ", strip=True).split())
-                  in_article_box = a.find_parent(["article", "h1", "h2", "h3", "h4"]) is not None
-                  looks_like_dated_article = bool(re.search(r"/\d{6,}", path_lower)) or path_lower.count("/") >= 2
+                  # اگر لینک دقیقاً پخش زنده ویدیویی بود و متن کوتاهی داشت رد می‌کنیم، اما گزارش زنده را نگه می‌داریم
+                  if path_lower == "/live" and len(text) < 20:
+                      continue
 
-                  if len(text) < 12 and not (in_article_box and looks_like_dated_article):
+                  in_article_box = a.find_parent(["article", "h1", "h2", "h3", "h4"]) is not None
+                  looks_like_article = bool(re.search(r"/\d{6,}", path_lower)) or "live" in path_lower or path_lower.count("/") >= 2
+
+                  if len(text) < 12 and not (in_article_box and looks_like_article):
                       continue
 
                   if not text:
-                      text = path_lower.split("/")[-1] or "مقاله"
+                      text = path_lower.split("/")[-1] or "خبر"
 
                   if clean_url not in seen_urls:
                       seen_urls.add(clean_url)
@@ -295,63 +416,126 @@ jobs:
 
               return candidates
 
-          def build_offline_index(index_path: Path, homepage_file: str, saved_articles: list):
-              """ساخت صفحه فهرست آفلاین با تم تاریک برای دسترسی سریع با یک کلیک"""
-              cards_html = []
+          def build_beautiful_offline_hub(index_path: Path, homepage_file: str, saved_articles: list):
+              """ساخت صفحه شروع_اینجا.html فوق‌العاده زیبا، مدرن، با جستجوی زنده و فیلتر"""
+              live_count = sum(1 for item in saved_articles if item.get("is_live"))
+              cards_list = []
+
               for idx, item in enumerate(saved_articles, 1):
                   safe_title = html.escape(item["title"])
+                  safe_summary = html.escape(item.get("summary") or "")
                   rel_href = quote(f"articles/{item['filename']}")
-                  cards_html.append(
-                      f'<a class="card" href="{rel_href}" data-title="{safe_title.lower()}">'
-                      f'<span class="num">{idx}</span>'
-                      f'<span class="title">{safe_title}</span>'
-                      f'</a>'
+                  is_live_str = "1" if item.get("is_live") else "0"
+                  badge_html = (
+                      '<span class="badge live">🔴 پوشش زنده / آپدیت کامل</span>'
+                      if item.get("is_live")
+                      else '<span class="badge normal">📰 گزارش / خبر</span>'
+                  )
+                  summary_html = f'<p class="summary">{safe_summary}</p>' if safe_summary else ""
+                  search_blob = f"{safe_title} {safe_summary}".lower()
+
+                  cards_list.append(
+                      f'      <a class="card" href="{rel_href}" data-live="{is_live_str}" data-search="{search_blob}">\n'
+                      f'        <div class="card-top">\n'
+                      f'          <span class="num">#{idx:02d}</span>\n'
+                      f'          {badge_html}\n'
+                      f'        </div>\n'
+                      f'        <h3 class="title">{safe_title}</h3>\n'
+                      f'        {summary_html}\n'
+                      f'      </a>'
                   )
 
-              all_cards = "\n".join(cards_html) if cards_html else '<p class="empty">مقاله‌ای ذخیره نشد.</p>'
+              cards_html = "\n".join(cards_list) if cards_list else '<p class="empty">مقاله‌ای ذخیره نشد.</p>'
               lines = [
                   '<!DOCTYPE html>',
                   '<html lang="fa" dir="rtl">',
                   '<head>',
                   '  <meta charset="UTF-8" />',
                   '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
-                  f'  <title>آرشیو آفلاین - {html.escape(site_host)} ({shamsi_readable})</title>',
+                  f'  <title>آرشیو آفلاین {html.escape(site_host)} | {shamsi_readable}</title>',
                   '  <style>',
-                  '    :root { color-scheme: dark; }',
+                  '    :root { color-scheme: dark; --bg: #060b19; --card: rgba(18, 27, 54, 0.85); --border: rgba(96, 165, 250, 0.18); --accent: #3b82f6; --text: #f1f5f9; --muted: #94a3b8; }',
                   '    * { box-sizing: border-box; }',
-                  '    body { margin: 0; font-family: Tahoma, Vazirmatn, sans-serif; background: #0b1020; color: #e5e7eb; line-height: 1.7; padding: 20px; }',
-                  '    .wrap { max-width: 980px; margin: 0 auto; }',
-                  '    .header { background: #131b33; border: 1px solid #243055; border-radius: 14px; padding: 20px; margin-bottom: 18px; }',
-                  '    h1 { margin: 0 0 8px; font-size: 20px; color: #ffffff; }',
-                  '    .meta { font-size: 13px; color: #9ca3af; margin-bottom: 14px; }',
-                  '    .btn-home { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 10px; font-size: 14px; font-weight: bold; }',
-                  '    .btn-home:hover { background: #1d4ed8; }',
-                  '    .search { width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #2d3b66; background: #11182c; color: #fff; font-size: 14px; margin-bottom: 16px; outline: none; }',
-                  '    .list { display: grid; gap: 10px; }',
-                  '    .card { display: flex; align-items: center; gap: 12px; text-decoration: none; background: #131b33; border: 1px solid #222e52; border-radius: 10px; padding: 12px 14px; color: #f3f4f6; transition: 0.15s; }',
-                  '    .card:hover { border-color: #3b82f6; background: #182342; }',
-                  '    .num { min-width: 30px; height: 30px; border-radius: 8px; background: #1f2d52; color: #93c5fd; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: bold; }',
-                  '    .title { font-size: 15px; }',
+                  '    body { margin: 0; font-family: "Segoe UI", Tahoma, sans-serif; background: radial-gradient(circle at top right, #111c44, var(--bg) 55%); color: var(--text); min-height: 100vh; padding: 24px 16px 48px; }',
+                  '    .wrap { max-width: 1120px; margin: 0 auto; }',
+                  '    .hero { background: linear-gradient(135deg, rgba(23, 37, 84, 0.92), rgba(15, 23, 42, 0.94)); border: 1px solid var(--border); border-radius: 20px; padding: 26px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); margin-bottom: 22px; }',
+                  '    .hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; }',
+                  '    .brand { display: flex; align-items: center; gap: 12px; }',
+                  '    .logo { width: 48px; height: 48px; border-radius: 14px; background: linear-gradient(135deg, #2563eb, #06b6d4); display: flex; align-items: center; justify-content: center; font-size: 24px; box-shadow: 0 8px 20px rgba(37, 99, 235, 0.4); }',
+                  '    h1 { margin: 0; font-size: 22px; color: #fff; }',
+                  '    .sub { margin: 4px 0 0; font-size: 13px; color: var(--muted); }',
+                  '    .btn-home { display: inline-flex; align-items: center; gap: 8px; background: linear-gradient(135deg, #2563eb, #1d4ed8); color: #fff; text-decoration: none; padding: 13px 22px; border-radius: 12px; font-size: 15px; font-weight: 700; box-shadow: 0 10px 25px rgba(37, 99, 235, 0.35); transition: transform 0.15s, box-shadow 0.15s; }',
+                  '    .btn-home:hover { transform: translateY(-2px); box-shadow: 0 14px 30px rgba(37, 99, 235, 0.5); }',
+                  '    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 20px; }',
+                  '    .stat { background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148, 163, 184, 0.14); border-radius: 12px; padding: 12px 14px; }',
+                  '    .stat-label { font-size: 12px; color: var(--muted); }',
+                  '    .stat-val { font-size: 16px; font-weight: 700; color: #fff; margin-top: 3px; }',
+                  '    .controls { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; align-items: center; }',
+                  '    .search { flex: 1; min-width: 240px; padding: 14px 18px; border-radius: 14px; border: 1px solid var(--border); background: rgba(15, 23, 42, 0.9); color: #fff; font-size: 14px; outline: none; }',
+                  '    .search:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2); }',
+                  '    .tabs { display: flex; gap: 8px; }',
+                  '    .tab { border: 1px solid var(--border); background: rgba(15, 23, 42, 0.85); color: var(--muted); padding: 11px 16px; border-radius: 12px; cursor: pointer; font-size: 13px; font-weight: 600; }',
+                  '    .tab.active { background: #2563eb; color: #fff; border-color: #3b82f6; }',
+                  '    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px; }',
+                  '    .card { display: flex; flex-direction: column; gap: 10px; text-decoration: none; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 16px; color: var(--text); transition: transform 0.16s, border-color 0.16s, background 0.16s; }',
+                  '    .card:hover { transform: translateY(-3px); border-color: #60a5fa; background: rgba(24, 37, 74, 0.95); }',
+                  '    .card-top { display: flex; justify-content: space-between; align-items: center; }',
+                  '    .num { font-size: 12px; font-weight: 700; color: #93c5fd; background: rgba(37, 99, 235, 0.2); padding: 4px 10px; border-radius: 8px; }',
+                  '    .badge { font-size: 11px; padding: 4px 9px; border-radius: 999px; font-weight: 600; }',
+                  '    .badge.live { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }',
+                  '    .badge.normal { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; }',
+                  '    .title { margin: 0; font-size: 15px; line-height: 1.65; color: #fff; }',
+                  '    .summary { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }',
+                  '    .empty { color: var(--muted); text-align: center; padding: 30px; }',
                   '  </style>',
                   '</head>',
                   '<body>',
                   '  <div class="wrap">',
-                  '    <div class="header">',
-                  f'      <h1>📰 آرشیو آفلاین {html.escape(site_host)} (نسخه {VERSION})</h1>',
-                  f'      <div class="meta">📅 تاریخ بک‌آپ: {html.escape(shamsi_readable)} | 📚 تعداد مقالات صفحه اصلی: {len(saved_articles)}</div>',
-                  f'      <a class="btn-home" href="{quote(homepage_file)}">🏠 باز کردن صفحه اصلی کامل سایت</a>',
+                  '    <div class="hero">',
+                  '      <div class="hero-top">',
+                  '        <div class="brand">',
+                  '          <div class="logo">📡</div>',
+                  '          <div>',
+                  f'            <h1>آرشیو آفلاین {html.escape(site_host)}</h1>',
+                  f'            <p class="sub">تهیه‌شده با موتور سریع کروم — نسخه {VERSION}</p>',
+                  '          </div>',
+                  '        </div>',
+                  f'        <a class="btn-home" href="{quote(f"articles/{homepage_file}")}">🌐 باز کردن صفحه اصلی کامل سایت (آفلاین)</a>',
+                  '      </div>',
+                  '      <div class="stats">',
+                  f'        <div class="stat"><div class="stat-label">📅 تاریخ و ساعت شمسی</div><div class="stat-val">{html.escape(shamsi_readable)}</div></div>',
+                  f'        <div class="stat"><div class="stat-label">📚 کل اخبار ذخیره‌شده</div><div class="stat-val">{len(saved_articles)} مقاله</div></div>',
+                  f'        <div class="stat"><div class="stat-label">🔴 صفحات پوشش زنده</div><div class="stat-val">{live_count} صفحه</div></div>',
+                  '        <div class="stat"><div class="stat-label">🌙 حالت نمایش</div><div class="stat-val">تم تاریک آفلاین</div></div>',
+                  '      </div>',
                   '    </div>',
-                  '    <input class="search" id="searchBox" type="text" placeholder="🔍 جستجو در تیتر اخبار آفلاین..." oninput="filterCards()" />',
-                  '    <div class="list" id="articleList">',
-                  f'      {all_cards}',
+                  '    <div class="controls">',
+                  '      <input class="search" id="searchBox" type="text" placeholder="🔍 جستجوی آنی در تیتر و متن خلاصه اخبار..." oninput="applyFilter()" />',
+                  '      <div class="tabs">',
+                  '        <button class="tab active" id="tabAll" onclick="setMode(\'all\')">همه اخبار</button>',
+                  '        <button class="tab" id="tabLive" onclick="setMode(\'live\')">🔴 فقط خبرهای زنده</button>',
+                  '      </div>',
+                  '    </div>',
+                  '    <div class="grid" id="articleList">',
+                  f'{cards_html}',
                   '    </div>',
                   '  </div>',
                   '  <script>',
-                  '    function filterCards() {',
+                  '    let currentMode = "all";',
+                  '    function setMode(mode) {',
+                  '      currentMode = mode;',
+                  '      document.getElementById("tabAll").classList.toggle("active", mode === "all");',
+                  '      document.getElementById("tabLive").classList.toggle("active", mode === "live");',
+                  '      applyFilter();',
+                  '    }',
+                  '    function applyFilter() {',
                   '      const q = document.getElementById("searchBox").value.trim().toLowerCase();',
                   '      document.querySelectorAll("#articleList .card").forEach(el => {',
-                  '        const t = el.getAttribute("data-title") || "";',
-                  '        el.style.display = t.includes(q) ? "flex" : "none";',
+                  '        const text = el.getAttribute("data-search") || "";',
+                  '        const isLive = el.getAttribute("data-live") === "1";',
+                  '        const matchText = text.includes(q);',
+                  '        const matchMode = currentMode === "all" || isLive;',
+                  '        el.style.display = (matchText && matchMode) ? "flex" : "none";',
                   '      });',
                   '    }',
                   '  </script>',
@@ -360,96 +544,122 @@ jobs:
               ]
               index_path.write_text("\n".join(lines), encoding="utf-8")
 
-          saved_articles = []
-          homepage_filename = "00_صفحه_اصلی.mhtml"
+          async def main():
+              homepage_filename = "00_صفحه_اصلی.mhtml"
+              saved_articles = []
 
-          with sync_playwright() as p:
-              browser = p.chromium.launch(
-                  headless=True,
-                  args=[
+              async with async_playwright() as p:
+                  launch_args = [
                       "--disable-blink-features=AutomationControlled",
                       "--no-sandbox",
                       "--disable-dev-shm-usage",
-                  ],
-              )
-              context = browser.new_context(
-                  color_scheme="dark",
-                  locale="fa-IR",
-                  timezone_id="Asia/Tehran",
-                  viewport={"width": 1366, "height": 900},
-                  user_agent=(
-                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) "
-                      "Chrome/131.0.0.0 Safari/537.36"
-                  ),
-              )
-              context.add_init_script(
-                  "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-              )
-
-              print("🌐 [۱/۳] در حال بارگذاری صفحه اصلی (تم تاریک + بستن تبلیغات و کوکی)...")
-              ok, home_title, home_html = load_and_capture_mhtml(
-                  context, TARGET_URL, work_dir / homepage_filename, is_homepage=True
-              )
-              if not ok or not home_html:
-                  print("❌ خطا: دریافت صفحه اصلی موفقیت‌آمیز نبود.")
-                  browser.close()
-                  sys.exit(1)
-
-              print(f"✅ صفحه اصلی ذخیره شد: {homepage_filename} ({home_title[:60]})")
-
-              print("🔍 [۲/۳] در حال استخراج لیست مقالات موجود در صفحه اصلی...")
-              article_links = extract_homepage_articles(home_html, TARGET_URL)
-              total_found = len(article_links)
-              print(f"📌 تعداد {total_found} مقاله در صفحه اصلی شناسایی شد.")
-
-              print("📰 [۳/۳] شروع بک‌آپ کامل آفلاین تک‌تک مقالات صفحه اصلی...")
-              for idx, item in enumerate(article_links, 1):
-                  url = item["url"]
-                  title = item["title"]
-                  fname = f"{idx:03d}_{sanitize_filename(title)}.mhtml"
-                  out_file = articles_dir / fname
-
-                  print(f"   [{idx}/{total_found}] ⏳ دریافت: {title[:65]}...")
+                  ]
                   try:
-                      success, page_title, _ = load_and_capture_mhtml(context, url, out_file, is_homepage=False)
-                      if success:
-                          final_title = page_title if len(page_title) > len(title) and "404" not in page_title else title
-                          saved_articles.append({"title": final_title, "filename": fname, "url": url})
-                          size_kb = out_file.stat().st_size // 1024
-                          print(f"   [{idx}/{total_found}] ✅ ذخیره شد ({size_kb} کیلوبایت)")
-                  except Exception as e:
-                      print(f"   [{idx}/{total_found}] ⚠️ خطا در این مقاله (رد شد): {e}")
+                      browser = await p.chromium.launch(channel="chrome", headless=True, args=launch_args)
+                      print("🟢 موتور مرورگر Google Chrome واقعی با موفقیت راه‌اندازی شد.")
+                  except Exception:
+                      browser = await p.chromium.launch(headless=True, args=launch_args)
+                      print("🟡 موتور Chromium راه‌اندازی شد.")
 
-              browser.close()
+                  context = await browser.new_context(
+                      color_scheme="dark",
+                      locale="fa-IR",
+                      timezone_id="Asia/Tehran",
+                      viewport={"width": 1366, "height": 900},
+                      user_agent=(
+                          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/131.0.0.0 Safari/537.36"
+                      ),
+                  )
+                  await context.add_init_script(
+                      "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                  )
 
-          print("🗂️ در حال ساخت صفحه فهرست آفلاین (START_HERE.html)...")
-          build_offline_index(work_dir / "START_HERE.html", homepage_filename, saved_articles)
+                  print("🌐 [۱/۳] دریافت صفحه اصلی (تم تاریک + حذف کوکی + باز کردن موارد بیشتر)...")
+                  ok, home_title, home_html, _, _, home_clicks = await load_and_capture_mhtml(
+                      context, TARGET_URL, articles_dir / homepage_filename, is_homepage=True
+                  )
+                  if not ok or not home_html:
+                      print("❌ خطا: دریافت صفحه اصلی انجام نشد.")
+                      await browser.close()
+                      sys.exit(1)
 
-          zip_filename = f"backup_{safe_host}_{shamsi_tag}.zip"
-          zip_path = Path(zip_filename)
-          print(f"🗜️ در حال فشرده‌سازی کل بک‌آپ در فایل {zip_filename} ...")
-          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-              for file_path in sorted(work_dir.rglob("*")):
-                  if file_path.is_file():
-                      zf.write(file_path, arcname=file_path.relative_to(work_dir))
+                  print(f"✅ صفحه اصلی کامل ذخیره شد inside articles/{homepage_filename} (تعداد بازکردن موارد بیشتر: {home_clicks})")
 
-          zip_size_mb = round(zip_path.stat().st_size / (1024 * 1024), 2)
-          print("============================================================")
-          print("✅ بک‌آپ با موفقیت آماده شد!")
-          print(f"📦 نام فایل زیپ: {zip_filename} ({zip_size_mb} مگابایت)")
-          print(f"📚 تعداد کل مقالات ذخیره‌شده: {len(saved_articles)} از {total_found}")
-          print("============================================================")
+                  print("🔍 [۲/۳] استخراج لینک مقالات و خبرهای زنده صفحه اصلی...")
+                  article_links = extract_homepage_articles(home_html, TARGET_URL)
+                  total_found = len(article_links)
+                  print(f"📌 تعداد {total_found} خبر/مقاله برای بک‌آپ هم‌زمان آماده شد.")
 
-          github_env = os.environ.get("GITHUB_ENV")
-          if github_env:
-              with open(github_env, "a", encoding="utf-8") as ef:
-                  ef.write(f"ZIP_FILE={zip_filename}\n")
-                  ef.write(f"SHAMSI_TAG=backup-{shamsi_tag}\n")
-                  ef.write(f"SHAMSI_READABLE={shamsi_readable}\n")
-                  ef.write(f"ARTICLES_COUNT={len(saved_articles)}\n")
-                  ef.write(f"ZIP_SIZE_MB={zip_size_mb}\n")
-                  ef.write(f"SITE_HOST={site_host}\n")
+                  print(f"⚡ [۳/۳] شروع دریافت سریع و موازی مقالات ({MAX_CONCURRENT_PAGES} صفحه هم‌زمان)...")
+                  sem = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
+
+                  async def process_one(idx: int, item: dict):
+                      url = item["url"]
+                      title = item["title"]
+                      fname = f"{idx:03d}_{sanitize_filename(title)}.mhtml"
+                      out_file = articles_dir / fname
+
+                      async with sem:
+                          print(f"   [{idx}/{total_found}] ⏳ در حال دریافت: {title[:60]}...")
+                          try:
+                              success, page_title, _, summary, is_live, clicks = await load_and_capture_mhtml(
+                                  context, url, out_file, is_homepage=False
+                              )
+                              if success:
+                                  final_title = page_title if len(page_title) > len(title) and "404" not in page_title else title
+                                  size_kb = out_file.stat().st_size // 1024
+                                  extra = f" | +{clicks} بخش زنده باز شد" if clicks > 0 else ""
+                                  print(f"   [{idx}/{total_found}] ✅ ذخیره شد ({size_kb} KB{extra})")
+                                  return {
+                                      "idx": idx,
+                                      "title": final_title,
+                                      "filename": fname,
+                                      "url": url,
+                                      "summary": summary,
+                                      "is_live": is_live,
+                                  }
+                          except Exception as e:
+                              print(f"   [{idx}/{total_found}] ⚠️ رد شد (خطا): {e}")
+                      return None
+
+                  tasks = [process_one(i, item) for i, item in enumerate(article_links, 1)]
+                  results = await asyncio.gather(*tasks)
+                  saved_articles = [r for r in results if r is not None]
+                  saved_articles.sort(key=lambda x: x["idx"])
+
+                  await browser.close()
+
+              print("🎨 در حال ساخت فایل زیبای شروع_اینجا.html ...")
+              build_beautiful_offline_hub(work_dir / "شروع_اینجا.html", homepage_filename, saved_articles)
+
+              zip_filename = f"backup_{safe_host}_{shamsi_tag}.zip"
+              zip_path = Path(zip_filename)
+              print(f"🗜️ در حال ساخت فایل فشرده {zip_filename} ...")
+              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for file_path in sorted(work_dir.rglob("*")):
+                      if file_path.is_file():
+                          zf.write(file_path, arcname=file_path.relative_to(work_dir))
+
+              zip_size_mb = round(zip_path.stat().st_size / (1024 * 1024), 2)
+              print("============================================================")
+              print("✅ عملیات بک‌آپ کامل با موفقیت انجام شد!")
+              print(f"📦 فایل زیپ: {zip_filename} ({zip_size_mb} مگابایت)")
+              print(f"📚 مقالات ذخیره‌شده: {len(saved_articles)} از {total_found}")
+              print("============================================================")
+
+              github_env = os.environ.get("GITHUB_ENV")
+              if github_env:
+                  with open(github_env, "a", encoding="utf-8") as ef:
+                      ef.write(f"ZIP_FILE={zip_filename}\n")
+                      ef.write(f"SHAMSI_TAG=backup-{shamsi_tag}\n")
+                      ef.write(f"SHAMSI_READABLE={shamsi_readable}\n")
+                      ef.write(f"ARTICLES_COUNT={len(saved_articles)}\n")
+                      ef.write(f"ZIP_SIZE_MB={zip_size_mb}\n")
+                      ef.write(f"SITE_HOST={site_host}\n")
+
+          asyncio.run(main())
           PYTHON_EOF
 
       - name: "☁️ مرحله ۵: انتشار فایل زیپ در بخش Releases گیت‌هاب"
@@ -460,15 +670,15 @@ jobs:
           gh release create "$SHAMSI_TAG" "$ZIP_FILE" \
             --title "بک‌آپ $SITE_HOST | $SHAMSI_READABLE (نسخه 1.0)" \
             --notes "📦 **بک‌آپ کامل آفلاین سایت (نسخه 1.0)**
-          - 🌐 **آدرس سایت:** ${{ github.event.inputs.custom_url || env.TARGET_URL }}
+          - 🌐 **آدرس سایت:** ${{ github.event.inputs.target_url }}
           - 📅 **تاریخ و ساعت شمسی:** $SHAMSI_READABLE
           - 📰 **تعداد مقالات صفحه اصلی ذخیره‌شده:** $ARTICLES_COUNT مقاله
           - 💾 **حجم فایل زیپ:** $ZIP_SIZE_MB مگابایت
 
           **روش استفاده آفلاین:**
-          فایل زیپ را دانلود و Extract کنید، سپس فایل \`START_HERE.html\` یا \`00_صفحه_اصلی.mhtml\` را با مرورگر **Google Chrome** باز کنید."
+          فایل زیپ را دانلود و Extract کنید؛ بیرون پوشه فقط فایل **\`شروع_اینجا.html\`** قرار دارد. آن را با **Google Chrome** باز کنید تا هم به صفحه اصلی و هم به تمام مقالات داخل پوشه \`articles\` دسترسی کامل داشته باشید."
           echo "✅ فایل زیپ با موفقیت در بخش Releases منتشر شد!"
 
       - name: "✅ مرحله ۶: پایان موفقیت‌آمیز عملیات"
         run: |
-          echo "🎉 تمام مراحل نسخه 1.0 با موفقیت انجام شد. تیک سبز!"
+          echo "🎉 تمام مراحل نسخه 1.0 با موفقیت کامل انجام شد. تیک سبز!"
