@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "interval_hours": 5,
+  "urls": [
+    "https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=1d",
+    "https://www.iranintl.com/finance"
+  ],
+  "sent_urls": [],
+  "last_finished_ts": 1796235193.7520137,
+  "last_finished_shamsi": "1405/09/11 - ساعت 21:43:10"
+}
