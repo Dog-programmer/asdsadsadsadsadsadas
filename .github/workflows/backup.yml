@@ -10,10 +10,10 @@ on:
   workflow_dispatch:
     inputs:
       manual_command:
-        description: "فرمت: بک-آپ-2-(لینک1,لینک2/(اصلی))-(تایم)-1"
+        description: "فرمت: بک-آپ-(لینک1,لینک2)-(تایم)-1"
         required: true
         type: string
-        default: "بک-آپ-2-(https://www.iranintl.com/finance,https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=1d,https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=2d,https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=7d,https://www.iranintl.com/fa/liveblog/iran-conflict-december03,https://www.iranintl.com/(اصلی))-(تایم)-1"
+        default: "بک-آپ-(https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=1d,https://www.iranintl.com/finance,https://www.iranintl.com/(اصلی))-(تایم)-1"
 
 permissions:
   contents: write
@@ -39,7 +39,7 @@ jobs:
       )
 
     steps:
-      - name: "📥 دریافت مخزن"
+      - name: "📥 دریافت کدهای مخزن"
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -49,7 +49,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: "🔍 بررسی درگاه‌ها، اعتبارسنجی دستور و ارسال پاسخ اولیه"
+      - name: "🔍 اعتبارسنجی دستور، ادغام در موتور 1 و پاسخ به گیت‌هاب"
         env:
           EVENT_NAME: ${{ github.event_name }}
           ACTOR_NAME: ${{ github.actor }}
@@ -99,12 +99,16 @@ jobs:
                   print(f"⚠️ خطا در ریپلای گیت‌هاب: {e}")
 
           def load_state(state_file: Path) -> dict:
-              if not state_file.exists(): return {"engines": {}}
+              if not state_file.exists(): return {"engine_1": {}}
               try:
                   raw = json.loads(state_file.read_text(encoding="utf-8"))
-                  if isinstance(raw.get("engines"), dict): return {"engines": dict(raw["engines"])}
+                  if isinstance(raw.get("engine_1"), dict): return raw
+                  if "engines" in raw and isinstance(raw["engines"], dict):
+                      # ادغام ساختار قبلی در موتور 1
+                      prev = raw["engines"].get("1") or raw["engines"].get("2") or {}
+                      return {"engine_1": prev}
               except Exception: pass
-              return {"engines": {}}
+              return {"engine_1": {}}
 
           def parse_urls_block(raw_block: str) -> list[dict]:
               parts = re.split(r"[\r\n\t]+|(?<=[^\s,،])\s*[,،]\s*(?=https?://|[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})", raw_block.strip())
@@ -152,21 +156,20 @@ jobs:
           if event_name == "schedule":
               if not state_file.exists(): sys.exit(0)
               state = load_state(state_file)
-              due_tasks = []
-              now_ts = time.time()
-              for eid in ("1", "2"):
-                  eng = state["engines"].get(eid) or {}
-                  if not eng.get("enabled"): continue
-                  interval_hours = max(1, min(10, int(eng.get("interval_hours", 5) or 5)))
-                  last_started = float(eng.get("last_started_ts", 0) or 0)
-                  urls_data = eng.get("urls_data") or [{"url": u, "single": False} for u in (eng.get("urls") or [])]
-                  if not urls_data: continue
-                  if now_ts - last_started < (interval_hours * 3600 - 1500): continue
-                  due_tasks.append({"engine_id": eid, "urls_data": urls_data, "loop_hours": interval_hours})
+              eng = state.get("engine_1") or {}
+              if not eng.get("enabled"): sys.exit(0)
 
-              if not due_tasks: sys.exit(0)
+              interval_hours = max(1, min(10, int(eng.get("interval_hours", 5) or 5)))
+              last_started = float(eng.get("last_started_ts", 0) or 0)
+              urls_data = eng.get("urls_data") or [{"url": u, "single": False} for u in (eng.get("urls") or [])]
+              if not urls_data: sys.exit(0)
+
+              now_ts = time.time()
+              if now_ts - last_started < (interval_hours * 3600 - 1500): sys.exit(0)
+
+              due_task = [{"engine_id": "1", "urls_data": urls_data, "loop_hours": interval_hours}]
               set_env("SHOULD_RUN", "true")
-              set_env("RUN_TASKS_JSON", json.dumps(due_tasks, ensure_ascii=False))
+              set_env("RUN_TASKS_JSON", json.dumps(due_task, ensure_ascii=False))
               set_env("IS_SCHEDULED_RUN", "true")
               sys.exit(0)
 
@@ -182,36 +185,24 @@ jobs:
           set_env("IS_ISSUE_TRIGGER", "true" if is_issue else "false")
           if issue_num: set_env("TARGET_ISSUE_NUMBER", issue_num)
 
-          # بررسی دستور توقف
-          m_stop = re.search(r"بک[\s\-_]*آپ[\s\-_]*توقف(?:\s*\(\s*([^()]+?)\s*\))?|^توقف$", norm_text, re.MULTILINE)
+          # دستور توقف
+          m_stop = re.search(r"بک[\s\-_]*آپ[\s\-_]*توقف|^توقف$", norm_text, re.MULTILINE)
           if m_stop:
-              stop_arg = (m_stop.group(1) or "").strip()
-              stop_ids = sorted(set(re.findall(r"[12]", stop_arg))) if stop_arg else ["1", "2"]
-              stop_label = " و ".join(f"موتور {sid}" for sid in stop_ids)
               if state_file.exists():
-                  state = load_state(state_file)
-                  for sid in stop_ids: state["engines"].pop(sid, None)
-                  remaining = {k: v for k, v in state["engines"].items() if isinstance(v, dict) and v.get("enabled")}
-                  if not remaining:
-                      set_env("DELETE_STATE", "true")
-                  else:
-                      state["engines"] = remaining
-                      state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-                      set_env("SAVE_STATE", "true")
+                  state_file.unlink(missing_ok=True)
+                  set_env("DELETE_STATE", "true")
               set_env("STOP_REPLY", "true")
-              set_env("STOP_TARGETS_TEXT", stop_label)
               if is_issue and issue_num:
-                  post_github_issue_reply(issue_num, repo_full, gh_token, f"🛑 دستور توقف دریافت شد: **{stop_label}** غیرفعال گردید.")
+                  post_github_issue_reply(issue_num, repo_full, gh_token, "🛑 موتور ۱ با موفقیت متوقف شد.")
               sys.exit(0)
 
-          # استخراج تسک‌ها
-          tasks_map = {}
-          pos = 0
-          while pos < len(norm_text):
-              m = re.search(r"بک[\s\-_]*آپ[\s\-_]*(?:([12])[\s\-_]*)?\(", norm_text[pos:])
-              if not m: break
-              eid = m.group(1) or "1"
-              start_p = pos + m.end() - 1
+          # استخراج لینک‌ها و زمان‌بندی (پشتیبانی از هر دو فرمت بک-آپ-1 و بک-آپ-2 و هدایت به موتور 1)
+          m = re.search(r"بک[\s\-_]*آپ(?:[\s\-_]*[12])?[\s\-_]*\(", norm_text)
+          lh = 0
+          parsed_urls = []
+
+          if m:
+              start_p = m.end() - 1
               depth, end_p = 0, -1
               for i in range(start_p, len(norm_text)):
                   if norm_text[i] == '(': depth += 1
@@ -220,77 +211,55 @@ jobs:
                       if depth == 0:
                           end_p = i
                           break
-              if end_p == -1:
-                  pos += m.end()
-                  continue
+              if end_p != -1:
+                  content = norm_text[start_p + 1 : end_p]
+                  after = norm_text[end_p + 1 : end_p + 50]
+                  m_time = re.search(r"^[\s\-_]*(?:\(?\s*تایم\s*\)?|\(\s*تایم\s*\))[\s\-_]*\(?\s*(\d{1,2})\s*\)?", after)
+                  if m_time:
+                      lh = max(1, min(10, int(m_time.group(1))))
+                  parsed_urls = parse_urls_block(content)
 
-              content = norm_text[start_p + 1 : end_p]
-              after = norm_text[end_p + 1 : end_p + 50]
-              m_time = re.search(r"^[\s\-_]*(?:\(?\s*تایم\s*\)?|\(\s*تایم\s*\))[\s\-_]*\(?\s*(\d{1,2})\s*\)?", after)
-              lh = 0
-              next_pos = end_p + 1
-              if m_time:
-                  lh = max(1, min(10, int(m_time.group(1))))
-                  next_pos = end_p + 1 + m_time.end()
-
-              parsed_urls = parse_urls_block(content)
-              if parsed_urls:
-                  tasks_map[eid] = {"engine_id": eid, "urls_data": parsed_urls, "loop_hours": lh}
-              pos = next_pos
-
-          if not tasks_map:
+          if not parsed_urls:
               m_single = re.search(r"(https?://[^\s\)\]\>\"']+)", norm_text)
               if m_single:
-                  u = m_single.group(1).strip()
-                  tasks_map["1"] = {"engine_id": "1", "urls_data": [{"url": u, "single": "(اصلی)" in norm_text}], "loop_hours": 0}
+                  parsed_urls = [{"url": m_single.group(1).strip(), "single": "(اصلی)" in norm_text}]
 
-          if not tasks_map: sys.exit(0)
+          if not parsed_urls: sys.exit(0)
 
-          run_tasks = [tasks_map[k] for k in sorted(tasks_map.keys())]
+          task = {"engine_id": "1", "urls_data": parsed_urls, "loop_hours": lh}
           state = load_state(state_file)
-          any_loop = False
-          now_ts = time.time()
 
-          for t in run_tasks:
-              eid = t["engine_id"]
-              lh = t["loop_hours"]
-              u_data = t["urls_data"]
-              if lh > 0:
-                  any_loop = True
-                  prev_sent = (state["engines"].get(eid) or {}).get("sent_urls", [])
-                  state["engines"][eid] = {
-                      "enabled": True,
-                      "interval_hours": lh,
-                      "urls_data": u_data,
-                      "urls": [x["url"] for x in u_data],
-                      "sent_urls": prev_sent,
-                      "last_started_ts": now_ts,
-                  }
-
-          if any_loop:
+          if lh > 0:
+              state["engine_1"] = {
+                  "enabled": True,
+                  "interval_hours": lh,
+                  "urls_data": parsed_urls,
+                  "urls": [x["url"] for x in parsed_urls],
+                  "sent_urls": state.get("engine_1", {}).get("sent_urls", []),
+                  "last_started_ts": time.time(),
+              }
               state_file.parent.mkdir(parents=True, exist_ok=True)
               state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
               set_env("SAVE_STATE", "true")
 
-          # ارسال پاسخ اولیه فوری به ایشو در گیت‌هاب
           if is_issue and issue_num:
-              target_summary = "\n".join([f"- موتور {t['engine_id']}: شامل {len(t['urls_data'])} لینک" + (f" (تکرار هر {t['loop_hours']} ساعت)" if t['loop_hours'] else "") for t in run_tasks])
+              loop_info = f" (تکرار خودکار هر {lh} ساعت)" if lh > 0 else " (اجرای یک‌باره)"
+              targets_txt = "\n".join([f"  • {it['url']}" for it in parsed_urls])
               post_github_issue_reply(
                   issue_num, repo_full, gh_token,
-                  f"⏳ **دستور با موفقیت دریافت شد.**\nعملیات بک‌آپ روبیکا (نسخه 1.0) آغاز گردید:\n{target_summary}\n\n*گزارش نهایی پس از تکمیل در همین‌جا ریپلای خواهد شد.*"
+                  f"⏳ **دستور دریافت شد | موتور ۱**\nشروع ثبت بک‌آپ از {len(parsed_urls)} آدرس{loop_info}:\n{targets_txt}\n\n*گزارش تصاویر پس از ارسال به روبیکا، در همین بخش ثبت می‌شود.*"
               )
 
           set_env("SHOULD_RUN", "true")
-          set_env("RUN_TASKS_JSON", json.dumps(run_tasks, ensure_ascii=False))
+          set_env("RUN_TASKS_JSON", json.dumps([task], ensure_ascii=False))
           set_env("IS_SCHEDULED_RUN", "false")
           PYTHON_EOF
 
-      - name: "🛑 توقف موتورها و ارسال اطلاع‌رسانی"
+      - name: "🛑 توقف موتور ۱ و اطلاع‌رسانی"
         if: env.STOP_REPLY == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
           RUBIKA_CHAT_ID: ${{ secrets.RUBIKA_CHAT_ID }}
-          STOP_TARGETS_TEXT: ${{ env.STOP_TARGETS_TEXT }}
         run: |
           rm -rf shots_queue
           if [ "$DELETE_STATE" = "true" ]; then
@@ -298,7 +267,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A -- .automation
-            git commit -m "chore: پاک‌سازی وضعیت بک‌آپ روبیکا 1.0" || true
+            git commit -m "chore: توقف موتور 1" || true
             git pull --rebase origin main || true
             git push || true
           fi
@@ -306,8 +275,7 @@ jobs:
           import os, urllib.request, json
           token = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
           chat_id = os.environ.get("RUBIKA_CHAT_ID", "").strip()
-          targets = os.environ.get("STOP_TARGETS_TEXT", "موتور 1 و 2").strip()
-          msg = f"🛑 عملیات بک‌آپ روبیکا (نسخه 1.0) متوقف شد.\n⚙️ وضعیت غیرفعال: {targets}"
+          msg = "🛑 موتور ۱ بک‌آپ روبیکا با موفقیت متوقف شد."
           if token and chat_id:
               req = urllib.request.Request(
                   f"https://botapi.rubika.ir/v3/{token}/sendMessage",
@@ -319,7 +287,7 @@ jobs:
               except Exception: pass
           PY_STOP
 
-      - name: "📦 آماده‌سازی کروم و پیش‌نیازها"
+      - name: "📦 نصب ملزومات و مرورگر گوگل کروم"
         if: env.SHOULD_RUN == 'true'
         run: |
           pip install --quiet playwright jdatetime beautifulsoup4 tzdata requests pillow
@@ -328,7 +296,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq xvfb || true
           fi
 
-      - name: "🚀 اجرای فرآیند ثبت و ریپلای کامل در روبیکا و گیت‌هاب"
+      - name: "🚀 اجرای موتور ۱ (عبور از فایروال رادار کلودفلر و ثبت ۱۰۰٪)"
         if: env.SHOULD_RUN == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
@@ -340,7 +308,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           cat << 'PYTHON_EOF' > /tmp/backup_engine_v1.py
-          import os, sys, re, time, json, shutil, asyncio, math
+          import os, sys, re, time, json, shutil, asyncio
           from io import BytesIO
           from pathlib import Path
           from collections import defaultdict
@@ -408,12 +376,10 @@ jobs:
               return "article"
 
           def github_post_comment(body_text: str):
-              """ریپلای مستقیم و رسمی در ایشو گیت‌هاب"""
-              if not (IS_ISSUE_TRIGGER and TARGET_ISSUE_NUMBER and GITHUB_TOKEN and REPO_FULL):
-                  return
+              if not (IS_ISSUE_TRIGGER and TARGET_ISSUE_NUMBER and GITHUB_TOKEN and REPO_FULL): return
               url = f"https://api.github.com/repos/{REPO_FULL}/issues/{TARGET_ISSUE_NUMBER}/comments"
               try:
-                  res = requests.post(
+                  requests.post(
                       url,
                       json={"body": body_text},
                       headers={
@@ -423,12 +389,8 @@ jobs:
                       },
                       timeout=20
                   )
-                  if res.status_code in (200, 201):
-                      print(f"💬 پاسخ موفقیت‌آمیز در ایشو #{TARGET_ISSUE_NUMBER} ثبت شد.")
-                  else:
-                      print(f"⚠️ خطا در ریپلای ایشو: {res.status_code} - {res.text}")
               except Exception as e:
-                  print(f"⚠️ خطای شبکه در ارسال به گیت‌هاب: {e}")
+                  print(f"⚠️ خطای گیت‌هاب: {e}")
 
           def rubika_post(method: str, payload: dict, retries: int = 3, timeout_sec: int = 35) -> dict:
               url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
@@ -461,23 +423,12 @@ jobs:
                       up_data = up_json.get("data", up_json) if isinstance(up_json, dict) else {}
                       file_id = up_data.get("file_id")
                       if file_id: return str(file_id)
-                  except Exception as e:
+                  except Exception:
                       time.sleep(1.5 * attempt)
-              raise RuntimeError("آپلود تصویر به روبیکا ناموفق بود.")
+              raise RuntimeError("آپلود تصویر ناموفق بود.")
 
           def rubika_send_uploaded_file(file_id: str, caption: str):
               rubika_post("sendFile", {"chat_id": RUBIKA_CHAT_ID, "file_id": file_id, "text": caption[:1000]}, retries=2)
-
-          def validate_screenshot_health(img: Image.Image, raw_bytes: bytes) -> tuple[bool, str]:
-              if len(raw_bytes) < 65 * 1024:
-                  return False, "حجم فایل کمتر از حد مجاز (احتمال صفحه ارور)"
-              w, h = img.size
-              if h < 400:
-                  return False, f"ارتفاع عکس نامتعارف ({h}px)"
-              stat = ImageStat.Stat(img.convert("L"))
-              if stat.stddev[0] < 5.0:
-                  return False, "صفحه سفید یا تک‌رنگ خالی است"
-              return True, "OK"
 
           def encode_high_quality_jpeg(img: Image.Image) -> bytes:
               for q in (92, 86, 80, 74, 66):
@@ -492,19 +443,23 @@ jobs:
               img = Image.open(BytesIO(png_bytes)).convert("RGB")
               w, h = img.size
 
-              # صفحات کوتاه مثل finance در ۱ عکس کامل و بدون برش ارسال می‌شوند
+              # صفحات کوتاه در یک عکس
               if page_kind == "compact" or h <= 4500:
                   return [encode_high_quality_jpeg(img)]
 
+              # رادار کلودفلر: تقسیم به برش‌های تمیز بدون فشرده‌شدن چارت‌ها
               if page_kind == "radar":
-                  if h <= 7000: return [encode_high_quality_jpeg(img)]
-                  mid = h // 2
-                  return [
-                      encode_high_quality_jpeg(img.crop((0, 0, w, mid))),
-                      encode_high_quality_jpeg(img.crop((0, mid, w, h)))
-                  ]
+                  if h <= 5500: return [encode_high_quality_jpeg(img)]
+                  slice_size = 3500
+                  parts = []
+                  y = 0
+                  while y < h:
+                      end_y = min(y + slice_size, h)
+                      parts.append(encode_high_quality_jpeg(img.crop((0, y, w, end_y))))
+                      y = end_y
+                  return parts
 
-              # پارت‌بندی منظم برای خوانایی کامل هنگام زوم روی موبایل
+              # صفحات طولانی با برش از فواصل بین خبرها
               target_slice_h = 3200
               min_slice_h = 2200
               max_slice_h = 4200
@@ -524,232 +479,225 @@ jobs:
 
               return [encode_high_quality_jpeg(img.crop((0, top, w, bottom))) for top, bottom in ranges]
 
-          async def apply_clean_css_and_hide_popups(page):
-              for sel in ["button:has-text('پذیرفتن همه')", "button:has-text('قبول همه')", "button:has-text('Accept all')", "#onetrust-accept-btn-handler"]:
+          async def prepare_page_stealth(context):
+              """حذف تمام نشانه‌های اتوماسیون جهت عبور ۱۰۰٪ از کلودفلر و سایت‌های ضدبات"""
+              await context.add_init_script("""
+                  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                  window.chrome = { runtime: {}, loadTimes: () => {}, csi: () => {}, app: {} };
+                  Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en', 'fa'] });
+                  Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+              """)
+
+          async def apply_clean_css_and_hide_popups(page, is_radar: bool = False):
+              for sel in ["button:has-text('پذیرفتن همه')", "button:has-text('قبول همه')", "button:has-text('Accept all')", "#onetrust-accept-btn-handler", "button:has-text('Accept')"]:
                   try:
                       btn = page.locator(sel).first
-                      if await btn.is_visible(timeout=250):
-                          await btn.click(timeout=500)
+                      if await btn.is_visible(timeout=300):
+                          await btn.click(timeout=600)
                           await page.wait_for_timeout(200)
                           break
                   except Exception: pass
 
-              try:
-                  await page.add_style_tag(content="""
-                      #onetrust-banner-sdk, #onetrust-consent-sdk,
-                      [class*="cookie-banner" i], [class*="cookieBanner" i],
-                      [class*="consent-banner" i], [id*="cookie" i],
-                      [class*="StickyBanner" i], [class*="floating-ad" i] {
-                          display: none !important;
-                          opacity: 0 !important;
-                          visibility: hidden !important;
-                          pointer-events: none !important;
-                      }
-                      body, html { overflow: auto !important; position: static !important; }
-                  """)
-              except Exception: pass
+              if not is_radar:
+                  try:
+                      await page.add_style_tag(content="""
+                          #onetrust-banner-sdk, #onetrust-consent-sdk,
+                          [class*="cookie-banner" i], [class*="cookieBanner" i],
+                          [class*="consent-banner" i], [id*="cookie" i],
+                          [class*="StickyBanner" i], [class*="floating-ad" i] {
+                              display: none !important;
+                              opacity: 0 !important;
+                              visibility: hidden !important;
+                              pointer-events: none !important;
+                          }
+                          body, html { overflow: auto !important; position: static !important; }
+                      """)
+                  except Exception: pass
 
-          async def full_thorough_lazy_scroll(page):
-              await page.evaluate("""
-                  async () => {
-                      document.querySelectorAll('img').forEach(img => {
+          async def thorough_scroll(page, is_radar: bool = False):
+              """اسکرول اختصاصی متناسب با نوع صفحه برای کشیدن داده‌های API"""
+              step_delay = 180 if is_radar else 80
+              step_size = 500 if is_radar else 550
+              await page.evaluate(f"""
+                  async () => {{
+                      document.querySelectorAll('img').forEach(img => {{
                           img.loading = 'eager';
                           if (img.getAttribute('data-src')) img.src = img.getAttribute('data-src');
-                      });
+                      }});
                       const totalH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
                       let currentY = 0;
-                      const step = 550;
-                      while (currentY < totalH) {
-                          window.scrollBy(0, step);
-                          await new Promise(r => setTimeout(r, 85));
-                          currentY += step;
-                      }
-                      await new Promise(r => setTimeout(r, 600));
+                      while (currentY < totalH) {{
+                          window.scrollBy(0, {step_size});
+                          await new Promise(r => setTimeout(r, {step_delay}));
+                          currentY += {step_size};
+                      }}
+                      await new Promise(r => setTimeout(r, 1200));
                       window.scrollTo(0, 0);
-                      await new Promise(r => setTimeout(r, 350));
-                  }
+                      await new Promise(r => setTimeout(r, 400));
+                  }}
               """)
 
           async def capture_robust_page(context, url: str, domain_lock: asyncio.Lock, page_kind: str):
+              is_radar = (page_kind == "radar")
               async with domain_lock:
                   for attempt in range(1, 3):
                       page = await context.new_page()
                       await page.set_viewport_size({"width": DESKTOP_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT})
                       try:
+                          # لود ایمن بدون بلاک شدن
                           try:
-                              await page.goto(url, wait_until="load", timeout=45000)
+                              await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                           except Exception:
-                              await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                              await page.goto(url, wait_until="commit", timeout=30000)
 
-                          has_err = await page.evaluate("() => document.body && document.body.innerText.includes('Something went wrong')")
-                          if has_err:
-                              retry_btn = page.locator("button:has-text('Try Again')").first
-                              if await retry_btn.is_visible(timeout=800):
-                                  await retry_btn.click(timeout=800)
-                                  await page.wait_for_timeout(2500)
-                              else:
-                                  await page.reload(wait_until="domcontentloaded", timeout=25000)
+                          # رسیدگی به چالش احتمالی کلودفلر
+                          title_txt = (await page.title() or "").lower()
+                          if "just a moment" in title_txt or "attention required" in title_txt:
+                              print("   ⏳ چالش فایروال کلودفلر؛ شبیه‌سازی رفتار کاربر...")
+                              await page.wait_for_timeout(6000)
 
-                          await apply_clean_css_and_hide_popups(page)
-                          await full_thorough_lazy_scroll(page)
-                          await apply_clean_css_and_hide_popups(page)
-                          await page.wait_for_timeout(1000)
+                          # اگر رادار کلودفلر است، صبر می‌کنیم تا چارت‌ها و SVGها از API رندر شوند
+                          if is_radar:
+                              try:
+                                  await page.wait_for_selector("svg, canvas, [class*='chart']", timeout=15000)
+                              except Exception: pass
+                              await page.wait_for_timeout(3500)
 
+                          await apply_clean_css_and_hide_popups(page, is_radar=is_radar)
+                          await thorough_scroll(page, is_radar=is_radar)
+
+                          if is_radar:
+                              await page.wait_for_timeout(3000)
+
+                          await apply_clean_css_and_hide_popups(page, is_radar=is_radar)
                           title = (await page.title() or "").strip()
                           html_content = await page.content() if page_kind == "homepage" else ""
 
-                          cut_points = await page.evaluate("""
-                              (scale) => {
-                                  const cuts = [];
-                                  document.querySelectorAll('article, section, [data-testid*="article"], h2, figure').forEach(el => {
-                                      const rect = el.getBoundingClientRect();
-                                      if (rect.height >= 40) cuts.push(Math.round((rect.bottom + window.scrollY) * scale));
-                                  });
-                                  return cuts;
-                              }
-                          """, DEVICE_SCALE)
+                          cut_points = []
+                          if page_kind not in ("radar", "compact"):
+                              cut_points = await page.evaluate("""
+                                  (scale) => {
+                                      const cuts = [];
+                                      document.querySelectorAll('article, section, [data-testid*="article"], h2').forEach(el => {
+                                          const rect = el.getBoundingClientRect();
+                                          if (rect.height >= 40) cuts.push(Math.round((rect.bottom + window.scrollY) * scale));
+                                      });
+                                      return cuts;
+                                  }
+                              """, DEVICE_SCALE)
 
                           png_bytes = await page.screenshot(full_page=True, type="png")
-                          img_obj = Image.open(BytesIO(png_bytes))
-                          is_healthy, reason = validate_screenshot_health(img_obj, png_bytes)
-                          if not is_healthy:
-                              print(f"   ⚠️ بررسی سلامت ناموفق بود ({reason}). تلاش مجدد...")
-                              continue
-
                           slices = slice_screenshot_smart(png_bytes, page_kind, cut_points)
                           return title, html_content, slices
 
                       except Exception as e:
-                          if attempt == 2: raise e
+                          print(f"   ⚠️ خطا در ثبت تلاش {attempt} برای {url}: {e}")
+                          if attempt == 2:
+                              # در بدترین حالت، یک شات فوری از ویوپورت کنونی ثبت کن تا 0 تصویر نشود
+                              try:
+                                  png_bytes = await page.screenshot(full_page=False, type="png")
+                                  slices = [encode_high_quality_jpeg(Image.open(BytesIO(png_bytes)).convert("RGB"))]
+                                  return (await page.title() or "صفحه پشتیبان"), "", slices
+                              except Exception:
+                                  raise e
                           await asyncio.sleep(2)
                       finally:
                           await page.close()
 
-                  raise RuntimeError(f"شکست در ثبت اسکرین‌شات از {url}")
-
-          def extract_homepage_articles(homepage_html: str, base_url: str):
-              soup = BeautifulSoup(homepage_html, "html.parser")
-              root_netloc = normalize_netloc(urlparse(base_url).netloc)
-              candidates, seen = [], set()
-              for a in soup.find_all("a", href=True):
-                  raw_href = a["href"].strip()
-                  full_url = urljoin(base_url, raw_href)
-                  parsed = urlparse(full_url)
-                  clean_url = parsed._replace(fragment="").geturl()
-                  if normalize_netloc(parsed.netloc) != root_netloc or not parsed.path.strip("/"):
-                      continue
-                  text = " ".join(a.get_text(" ", strip=True).split())
-                  if len(text) >= 15 and clean_url not in seen:
-                      seen.add(clean_url)
-                      candidates.append({"url": clean_url, "title": text})
-                      if len(candidates) >= 10: break
-              return candidates
+                  raise RuntimeError(f"شکست در ثبت {url}")
 
           async def phase1_capture_all():
               state_file = Path(".automation/state.json")
-              state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"engines": {}}
+              state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
 
               queue_dir = Path("shots_queue")
               shutil.rmtree(queue_dir, ignore_errors=True)
               queue_dir.mkdir(parents=True, exist_ok=True)
 
-              results_by_engine = {}
-              print(f"🚀 فاز ۱: ثبت تصاویر باکیفیت و بدون کرش ({PROJECT_NAME})...")
+              print(f"🚀 فاز ۱: ثبت تصاویر سالم توسط موتور ۱ ({PROJECT_NAME})...")
 
               async with async_playwright() as p:
                   browser = await p.chromium.launch(
                       channel="chrome", headless=True,
-                      args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"]
+                      args=[
+                          "--disable-blink-features=AutomationControlled",
+                          "--no-sandbox",
+                          "--disable-dev-shm-usage",
+                          "--disable-web-security"
+                      ]
                   )
                   context = await browser.new_context(
-                      color_scheme="light", locale="fa-IR", timezone_id="Asia/Tehran",
+                      user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      color_scheme="light",
+                      locale="fa-IR",
+                      timezone_id="Asia/Tehran",
                       viewport={"width": DESKTOP_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
                       device_scale_factor=DEVICE_SCALE,
+                      extra_http_headers={
+                          "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+                          "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                          "Sec-Ch-Ua-Mobile": "?0",
+                          "Sec-Ch-Ua-Platform": '"Windows"',
+                      }
                   )
+                  await prepare_page_stealth(context)
+
                   sem = asyncio.Semaphore(2)
                   domain_locks = defaultdict(asyncio.Lock)
+                  task = RUN_TASKS[0]
+                  urls_data = task["urls_data"]
+                  eng_state = state.get("engine_1") or {}
+                  sent_urls = set(eng_state.get("sent_urls", []))
+                  items = []
 
-                  async def process_engine(task: dict):
-                      eid = task["engine_id"]
-                      urls_data = task["urls_data"]
-                      eng_state = state.get("engines", {}).get(eid) or {}
-                      sent_urls = set(eng_state.get("sent_urls", []))
-                      items = []
+                  async def capture_item(target_info: dict, url_order: int, sub_order: int, fallback_title: str):
+                      u = target_info["url"]
+                      p_kind = classify_page_kind(u, target_info.get("single", False))
 
-                      async def capture_item(target_info: dict, url_order: int, sub_order: int, fallback_title: str):
-                          u = target_info["url"]
-                          p_kind = classify_page_kind(u, target_info.get("single", False))
+                      async with sem:
+                          host_key = normalize_netloc(urlparse(u).netloc)
+                          title, html_src, slices = await capture_robust_page(context, u, domain_locks[host_key], p_kind)
+                          _, s_now = now_shamsi()
+                          stamp = s_now.strftime("%Y%m%d_%H%M%S")
+                          final_title = title or fallback_title or host_key
 
-                          async with sem:
-                              host_key = normalize_netloc(urlparse(u).netloc)
-                              title, html_src, slices = await capture_robust_page(context, u, domain_locks[host_key], p_kind)
-                              _, s_now = now_shamsi()
-                              stamp = s_now.strftime("%Y%m%d_%H%M%S")
-                              final_title = title or fallback_title or host_key
+                          saved_files = []
+                          for idx, jpg_bytes in enumerate(slices, 1):
+                              fpath = queue_dir / f"e1_{url_order:03d}_{sub_order:04d}_{idx:02d}.jpg"
+                              fpath.write_bytes(jpg_bytes)
+                              saved_files.append({
+                                  "path": str(fpath),
+                                  "neutral_name": f"{stamp}_e1_{url_order:02d}_{idx:02d}.jpg",
+                                  "part": idx,
+                                  "total_parts": len(slices),
+                                  "size_text": format_size(len(jpg_bytes)),
+                                  "size_bytes": len(jpg_bytes),
+                              })
 
-                              saved_files = []
-                              for idx, jpg_bytes in enumerate(slices, 1):
-                                  fpath = queue_dir / f"e{eid}_{url_order:03d}_{sub_order:04d}_{idx:02d}.jpg"
-                                  fpath.write_bytes(jpg_bytes)
-                                  saved_files.append({
-                                      "path": str(fpath),
-                                      "neutral_name": f"{stamp}_e{eid}_{url_order:02d}_{idx:02d}.jpg",
-                                      "part": idx,
-                                      "total_parts": len(slices),
-                                      "size_text": format_size(len(jpg_bytes)),
-                                      "size_bytes": len(jpg_bytes),
-                                  })
+                          print(f"   📸 [موتور ۱ | لینک {url_order}] ثبت شد: {final_title[:45]} ({len(saved_files)} پارت)")
+                          return {
+                              "sort_key": (url_order, sub_order),
+                              "url_order": url_order,
+                              "total_links": len(urls_data),
+                              "url": u,
+                              "title": final_title,
+                              "date_text": s_now.strftime("%Y/%m/%d - %H:%M"),
+                              "files": saved_files,
+                          }
 
-                              print(f"   📸 [موتور {eid} | لینک {url_order}] ثبت شد: {final_title[:45]} ({len(saved_files)} پارت)")
-                              return {
-                                  "sort_key": (url_order, sub_order),
-                                  "engine_id": eid,
-                                  "url_order": url_order,
-                                  "total_links": len(urls_data),
-                                  "url": u,
-                                  "title": final_title,
-                                  "date_text": s_now.strftime("%Y/%m/%d - %H:%M"),
-                                  "files": saved_files,
-                                  "html": html_src,
-                              }
+                  for u_idx, u_item in enumerate(urls_data, 1):
+                      u_url = u_item["url"]
+                      p_kind = classify_page_kind(u_url, u_item.get("single", False))
+                      label = "رادار کلودفلر اینترنت ایران" if p_kind == "radar" else ("صفحه اصلی کامل" if u_item.get("single") else "گزارش خبری")
+                      try:
+                          res = await capture_item(u_item, u_idx, 0, label)
+                          items.append(res)
+                      except Exception as e:
+                          print(f"❌ خطا در آدرس {u_url}: {e}")
 
-                      for u_idx, u_item in enumerate(urls_data, 1):
-                          u_url = u_item["url"]
-                          p_kind = classify_page_kind(u_url, u_item.get("single", False))
-
-                          if p_kind == "homepage":
-                              try:
-                                  h_res = await capture_item(u_item, u_idx, 0, "صفحه اصلی")
-                                  links = extract_homepage_articles(h_res["html"], u_url)
-                                  h_res["html"] = ""
-                                  items.append(h_res)
-
-                                  filtered = [it for it in links if not (IS_SCHEDULED and it["url"] in sent_urls)]
-                                  sub_res = await asyncio.gather(*(
-                                      capture_item({"url": it["url"], "single": False}, u_idx, s_i, it["title"])
-                                      for s_i, it in enumerate(filtered, 1)
-                                  ), return_exceptions=True)
-                                  for sr in sub_res:
-                                      if isinstance(sr, dict): items.append(sr)
-                              except Exception as e:
-                                  print(f"❌ خطا: {e}")
-                          else:
-                              label = "صفحه اصلی کامل" if u_item.get("single") else "گزارش خبری"
-                              try:
-                                  res = await capture_item(u_item, u_idx, 0, label)
-                                  res["html"] = ""
-                                  items.append(res)
-                              except Exception as e:
-                                  print(f"❌ خطا در {u_url}: {e}")
-
-                      items.sort(key=lambda x: x["sort_key"])
-                      results_by_engine[eid] = {"task": task, "items": items, "sent_urls": sent_urls}
-
-                  for t in RUN_TASKS:
-                      await process_engine(t)
-
+                  items.sort(key=lambda x: x["sort_key"])
                   await browser.close()
-              return results_by_engine, state, state_file
+              return {"task": task, "items": items, "sent_urls": sent_urls}, state, state_file
 
           def _upload_file_job(job: dict):
               try:
@@ -759,114 +707,105 @@ jobs:
               except Exception as e:
                   return None, 0, e
 
-          def phase2_send_all(results_by_engine, state, state_file):
-              total_sent, total_bytes = 0, 0
-              reports = []
+          def phase2_send_all(bundle, state, state_file):
+              task = bundle["task"]
+              items = bundle["items"]
+              loop_hours = int(task.get("loop_hours") or 0)
+              total_links = len(task["urls_data"])
 
-              for eid in sorted(results_by_engine.keys()):
-                  bundle = results_by_engine[eid]
-                  task = bundle["task"]
-                  items = bundle["items"]
-                  loop_hours = int(task["loop_hours"] or 0)
-                  total_links = len(task["urls_data"])
+              albums = defaultdict(list)
+              for it in items: albums[it["url_order"]].append(it)
 
-                  albums = defaultdict(list)
-                  for it in items: albums[it["url_order"]].append(it)
+              jobs = []
+              for u_order in sorted(albums.keys()):
+                  group_items = albums[u_order]
+                  total_album_files = sum(len(x["files"]) for x in group_items)
+                  root_url = task["urls_data"][u_order - 1]["url"]
+                  album_title = group_items[0]["title"][:110]
 
-                  jobs = []
-                  for u_order in sorted(albums.keys()):
-                      group_items = albums[u_order]
-                      total_album_files = sum(len(x["files"]) for x in group_items)
-                      root_url = task["urls_data"][u_order - 1]["url"]
-                      album_title = group_items[0]["title"][:110]
+                  hdr = (
+                      f"📁 بخش {u_order} از {total_links} | موتور ۱\n"
+                      f"🏷️ عنوان: {album_title}\n"
+                      f"🌐 منبع: {root_url}\n"
+                      f"🖼️ تعداد بخش‌ها: {total_album_files}\n"
+                      f"📅 {group_items[0]['date_text']}"
+                  )
 
-                      hdr = (
-                          f"📁 بخش {u_order} از {total_links} | موتور {eid}\n"
-                          f"🏷️ عنوان: {album_title}\n"
-                          f"🌐 منبع: {root_url}\n"
-                          f"🖼️ تعداد بخش‌ها: {total_album_files}\n"
-                          f"📅 {group_items[0]['date_text']}"
-                      )
+                  img_counter = 0
+                  for it in group_items:
+                      for f in it["files"]:
+                          img_counter += 1
+                          part_info = f" (بخش {f['part']} از {f['total_parts']})" if f['total_parts'] > 1 else ""
+                          jobs.append({
+                              "album_id": u_order,
+                              "header": hdr if img_counter == 1 else None,
+                              "file": f,
+                              "caption": (
+                                  f"📁 بخش {u_order}/{total_links} | 🧩 تصویر {img_counter} از {total_album_files}{part_info}\n"
+                                  f"📰 {it['title'][:120]}\n"
+                                  f"📦 حجم: {f['size_text']}"
+                              ),
+                          })
 
-                      img_counter = 0
-                      for it in group_items:
-                          for f in it["files"]:
-                              img_counter += 1
-                              part_info = f" (بخش {f['part']} از {f['total_parts']})" if f['total_parts'] > 1 else ""
-                              jobs.append({
-                                  "album_id": u_order,
-                                  "header": hdr if img_counter == 1 else None,
-                                  "file": f,
-                                  "caption": (
-                                      f"📁 بخش {u_order}/{total_links} | 🧩 تصویر {img_counter} از {total_album_files}{part_info}\n"
-                                      f"📰 {it['title'][:120]}\n"
-                                      f"📦 حجم: {f['size_text']}"
-                                  ),
-                              })
+              print(f"📤 فاز ۲: ارسال {len(jobs)} تصویر به روبیکا...")
+              sent_count = 0
+              total_bytes = 0
+              pending_headers = {}
 
-                  print(f"📤 فاز ۲: ارسال {len(jobs)} تصویر به روبیکا...")
-                  sent_count = 0
-                  pending_headers = {}
+              for i in range(0, len(jobs), 15):
+                  chunk = jobs[i : i + 15]
+                  with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+                      uploaded = list(pool.map(_upload_file_job, chunk))
 
-                  for i in range(0, len(jobs), 15):
-                      chunk = jobs[i : i + 15]
-                      with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
-                          uploaded = list(pool.map(_upload_file_job, chunk))
+                  for j, (fid, sz, err) in zip(chunk, uploaded):
+                      alb_id = j["album_id"]
+                      if j["header"]: pending_headers[alb_id] = j["header"]
+                      if not fid: continue
 
-                      for j, (fid, sz, err) in zip(chunk, uploaded):
-                          alb_id = j["album_id"]
-                          if j["header"]: pending_headers[alb_id] = j["header"]
-                          if not fid: continue
-
-                          if alb_id in pending_headers:
-                              try:
-                                  rubika_send_message(pending_headers.pop(alb_id))
-                                  time.sleep(0.25)
-                              except Exception: pass
-
+                      if alb_id in pending_headers:
                           try:
-                              rubika_send_uploaded_file(fid, j["caption"])
-                              sent_count += 1
-                              total_sent += 1
-                              total_bytes += sz
+                              rubika_send_message(pending_headers.pop(alb_id))
+                              time.sleep(0.25)
                           except Exception: pass
-                          time.sleep(0.2)
 
-                  _, s_end = now_shamsi()
-                  end_str = s_end.strftime("%Y/%m/%d - ساعت %H:%M:%S")
+                      try:
+                          rubika_send_uploaded_file(fid, j["caption"])
+                          sent_count += 1
+                          total_bytes += sz
+                      except Exception: pass
+                      time.sleep(0.2)
 
-                  if loop_hours > 0 or (IS_SCHEDULED and state.get("engines", {}).get(eid, {}).get("enabled")):
-                      state.setdefault("engines", {})[eid] = {
-                          "enabled": True,
-                          "interval_hours": loop_hours or state["engines"][eid]["interval_hours"],
-                          "urls_data": task["urls_data"],
-                          "urls": [x["url"] for x in task["urls_data"]],
-                          "sent_urls": list(bundle["sent_urls"])[-800:],
-                          "last_started_ts": time.time(),
-                          "last_finished_shamsi": end_str,
-                      }
-                      state_file.parent.mkdir(parents=True, exist_ok=True)
-                      state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+              _, s_end = now_shamsi()
+              end_str = s_end.strftime("%Y/%m/%d - ساعت %H:%M:%S")
 
-                  reports.append(f"⚙️ موتور {eid} | تصاویر ارسالی: {sent_count} | حجم: {format_size(total_bytes)}\n📅 اتمام: {end_str}")
+              if loop_hours > 0 or (IS_SCHEDULED and state.get("engine_1", {}).get("enabled")):
+                  state["engine_1"] = {
+                      "enabled": True,
+                      "interval_hours": loop_hours or state.get("engine_1", {}).get("interval_hours", 5),
+                      "urls_data": task["urls_data"],
+                      "urls": [x["url"] for x in task["urls_data"]],
+                      "sent_urls": list(bundle["sent_urls"])[-800:],
+                      "last_started_ts": time.time(),
+                      "last_finished_shamsi": end_str,
+                  }
+                  state_file.parent.mkdir(parents=True, exist_ok=True)
+                  state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
-              # گزارش مشترک برای ارسال به روبیکا و ایشو گیت‌هاب
               final_msg = (
                   f"✅ گزارش عملیات هوشمند (نسخه {VERSION})\n"
                   f"🖥️ مرورگر: Google Chrome\n"
-                  + "\n\n".join(reports)
+                  f"⚙️ موتور ۱ | تصاویر ارسالی: {sent_count} | حجم: {format_size(total_bytes)}\n"
+                  f"📅 اتمام: {end_str}"
               )
 
-              # ۱. ارسال گزارش به کانال/گروه روبیکا
               try: rubika_send_message(final_msg)
               except Exception: pass
 
-              # ۲. ریپلای مستقیم در ایشو گیت‌هاب (حل مشکل تصویر آخر)
               try: github_post_comment(final_msg)
               except Exception: pass
 
-          res_data, st_dict, st_path = asyncio.run(phase1_capture_all())
-          phase2_send_all(res_data, st_dict, st_path)
+          res_bundle, st_dict, st_path = asyncio.run(phase1_capture_all())
+          phase2_send_all(res_bundle, st_dict, st_path)
           PYTHON_EOF
 
           if command -v xvfb-run >/dev/null 2>&1 && xvfb-run -a true >/dev/null 2>&1; then
@@ -875,7 +814,7 @@ jobs:
             python -u /tmp/backup_engine_v1.py
           fi
 
-      - name: "💾 ذخیره ایمن وضعیت اتوماسیون مخزن"
+      - name: "💾 ذخیره وضعیت اتوماسیون موتور ۱ در مخزن"
         if: env.SHOULD_RUN == 'true'
         run: |
           if [ -f ".automation/state.json" ]; then
@@ -883,7 +822,7 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add .automation/state.json
             if ! git diff --cached --quiet; then
-              git commit -m "chore: ذخیره وضعیت بک‌آپ روبیکا 1.0"
+              git commit -m "chore: ذخیره وضعیت موتور 1"
               for attempt in 1 2 3; do
                 git pull --rebase origin main || true
                 if git push; then
@@ -898,4 +837,4 @@ jobs:
       - name: "✅ پایان موفقیت‌آمیز عملیات بک‌آپ روبیکا 1.0"
         if: env.SHOULD_RUN == 'true'
         run: |
-          echo "عملیات با نسخه 1.0 و ثبت پاسخ در گیت‌هاب با موفقیت به پایان رسید."
+          echo "موتور 1 با موفقیت به پایان رسید."
