@@ -1,23 +1,18 @@
 name: "سیستم هوشمند بک‌آپ و ربات روبیکا (نسخه 1.0)"
 
 on:
-  issues:
-    types: [opened, edited]
-  issue_comment:
-    types: [created]
   schedule:
     # بررسی سبک ساعتی (در صورت نرسیدن زمان، در ۳ ثانیه بدون نصب ابزار بسته می‌شود)
     - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       manual_command:
-        description: "دستور دستی (مثال: بک-آپ-2(5)-https://www.iranintl.com/ یا بک-آپ-1-https://...)"
+        description: "فرمت: بک-آپ-1-آدرس | بک-آپ-2-آدرس | بک-آپ-2(5)-آدرس | بک-آپ-توقف"
         required: true
         type: string
 
 permissions:
   contents: write
-  issues: write
 
 concurrency:
   group: rubika-backup-engine-lock
@@ -28,14 +23,8 @@ jobs:
     name: "اجرای موتور هوشمند (نسخه 1.0)"
     runs-on: ubuntu-latest
     timeout-minutes: 300
-    # قفل امنیتی لایه اول: فقط مالک مخزن می‌تواند با Issue/Comment اجرا را فعال کند
-    if: >
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      (
-        (github.event_name == 'issues' || github.event_name == 'issue_comment') &&
-        github.actor == github.repository_owner
-      )
+    # قفل امنیتی لایه اول: فقط مالک مخزن می‌تواند اجرا کند (در مخزن عمومی دکمه Run workflow برای دیگران مخفی است)
+    if: github.event_name == 'schedule' || github.actor == github.repository_owner
 
     steps:
       - name: "📥 مرحله ۱: دریافت کدها و وضعیت مخزن"
@@ -51,10 +40,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           ACTOR_NAME: ${{ github.actor }}
           ALLOWED_GITHUB_USER: ${{ secrets.ALLOWED_GITHUB_USER }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
           MANUAL_CMD: ${{ github.event.inputs.manual_command }}
           PYTHONUNBUFFERED: "1"
         run: |
@@ -84,7 +69,7 @@ jobs:
           allowed_user = os.environ.get("ALLOWED_GITHUB_USER", "").strip()
 
           # قفل امنیتی لایه دوم
-          if event_name in ("issues", "issue_comment", "workflow_dispatch") and allowed_user:
+          if event_name == "workflow_dispatch" and allowed_user:
               if actor.lower() != allowed_user.lower():
                   print(f"⛔ دسترسی غیرمجاز: کاربر {actor} مجاز به اجرای ربات نیست.")
                   sys.exit(1)
@@ -99,6 +84,7 @@ jobs:
 
           set_env("SHOULD_RUN", "false")
           set_env("SAVE_STATE", "false")
+          set_env("STOP_REPLY", "false")
 
           # حالت ۱: بررسی زمان‌بندی ساعتی (schedule)
           if event_name == "schedule":
@@ -113,8 +99,7 @@ jobs:
                   print("⚠️ آدرس در حافظه اتوماسیون خالی است. خروج سریع.")
                   sys.exit(0)
 
-              # الگوریتم ضدتداخل: محاسبه فاصله از زمان «پایان» اجرای قبلی
-              # یک ارفاق ۲۵ دقیقه‌ای برای تلورانس cron در ساعات بزرگتر از ۱ ساعت در نظر گرفته شده
+              # الگوریتم ضدتداخل: شمارش زمان از لحظه «پایان» اجرای قبلی
               tolerance = 600 if interval_hours <= 1 else 1500
               required_wait = (interval_hours * 3600) - tolerance
               elapsed = time.time() - last_finished
@@ -134,18 +119,10 @@ jobs:
               set_env("IS_SCHEDULED_RUN", "true")
               sys.exit(0)
 
-          # حالت ۲: بررسی دستور از Issue / Comment / اجرای دستی
-          raw_text = ""
-          if event_name == "workflow_dispatch":
-              raw_text = os.environ.get("MANUAL_CMD", "")
-          elif event_name == "issue_comment":
-              raw_text = os.environ.get("COMMENT_BODY", "")
-          elif event_name == "issues":
-              raw_text = f"{os.environ.get('ISSUE_TITLE', '')}\n{os.environ.get('ISSUE_BODY', '')}"
-
+          # حالت ۲: بررسی دستور دستی از کادر Run workflow
+          raw_text = os.environ.get("MANUAL_CMD", "")
           norm_text = to_ascii_digits(raw_text).strip()
 
-          # بررسی دستور توقف
           if re.search(r"بک[\s\-_]*آپ[\s\-_]*توقف|^توقف$", norm_text, re.MULTILINE):
               print("🛑 دستور توقف اتوماسیون دریافت شد.")
               state["enabled"] = False
@@ -156,21 +133,21 @@ jobs:
               set_env("STOP_REPLY", "true")
               sys.exit(0)
 
-          # الگوهای دستور:
-          # بک-آپ-1-https://...
-          # بک-آپ-2-https://...
-          # بک-آپ-2(5)-https://...
           m = re.search(
               r"بک[\s\-_]*آپ[\s\-_]*(1|2)(?:\s*\(\s*(\d{1,2})\s*\))?[\s\-_]+(https?://[^\s\)\]\>\"']+)",
               norm_text
           )
 
           if not m:
-              # اگر فقط نوشته شده بود بک-آپ-https://... پیش‌فرض موتور ۱ باشد
               m_fallback = re.search(r"بک[\s\-_]*آپ[\s\-_]+(https?://[^\s\)\]\>\"']+)", norm_text)
               if not m_fallback:
-                  print("ℹ️ در این متن دستور معتبری برای بک‌آپ وجود نداشت. خروج بدون مصرف منابع.")
-                  sys.exit(0)
+                  print("❌ فرمت دستور اشتباه است!")
+                  print("📌 دستورهای مجاز:")
+                  print("   بک-آپ-1-https://...")
+                  print("   بک-آپ-2-https://...")
+                  print("   بک-آپ-2(5)-https://...")
+                  print("   بک-آپ-توقف")
+                  sys.exit(1)
               mode = "1"
               loop_hours = 0
               target_url = m_fallback.group(1).strip()
@@ -192,7 +169,7 @@ jobs:
           elif mode == "1" and loop_hours > 0:
               loop_hours = 0
 
-          print(f"✅ دستور معتبر شناسایی شد -> موتور: {mode} | لوپ: {loop_hours} ساعت | آدرس: {target_url}")
+          print(f"✅ دستور تایید شد -> موتور: {mode} | لوپ: {loop_hours} ساعت | آدرس: {target_url}")
           set_env("SHOULD_RUN", "true")
           set_env("RUN_MODE", mode)
           set_env("TARGET_URL", target_url)
@@ -200,22 +177,37 @@ jobs:
           set_env("IS_SCHEDULED_RUN", "false")
           PYTHON_EOF
 
-      - name: "🛑 ثبت توقف و پاسخ در Issue (در صورت دستور توقف)"
+      - name: "🛑 ثبت توقف اتوماسیون و اطلاع در روبیکا"
         if: env.STOP_REPLY == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          RUBIKA_CHAT_ID: ${{ secrets.RUBIKA_CHAT_ID }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase || true
           git add .automation/state.json
           if ! git diff --cached --quiet; then
             git commit -m "chore: توقف اتوماسیون بک‌آپ"
             git push
           fi
-          if [ -n "$ISSUE_NUMBER" ]; then
-            gh issue comment "$ISSUE_NUMBER" --body "🛑 **اتوماسیون لوپ متوقف شد.** دیگر پیام یا اسکرین‌شاتی در زمان‌بندی ساعتی ارسال نخواهد شد."
-          fi
+          python - << 'PY_STOP'
+          import os, urllib.request, json
+          token = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("RUBIKA_CHAT_ID", "").strip()
+          if token and chat_id:
+              req = urllib.request.Request(
+                  f"https://botapi.rubika.ir/v3/{token}/sendMessage",
+                  data=json.dumps({"chat_id": chat_id, "text": "🛑 اتوماسیون لوپ با دستور شما متوقف شد."}).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=15)
+              except Exception:
+                  pass
+          PY_STOP
+          echo "🛑 اتوماسیون با موفقیت متوقف شد."
 
       - name: "📦 مرحله ۴: نصب ابزارها و موتور Google Chrome"
         if: env.SHOULD_RUN == 'true'
@@ -287,7 +279,6 @@ jobs:
               if not p:
                   return True
               parts = [x for x in p.split("/") if x]
-              # مسیرهای کوتاه مثل /fa یا /persian به عنوان صفحه بخش اصلی در نظر گرفته می‌شوند
               if len(parts) == 1 and len(parts[0]) <= 12 and not re.search(r"\d{4,}", parts[0]):
                   return True
               return False
@@ -297,7 +288,6 @@ jobs:
               cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
               return (cleaned or "article")[:max_len].rstrip("._ ")
 
-          # --- توابع رسمی API روبیکا (v3) ---
           def rubika_post(method: str, payload: dict, retries: int = 3) -> dict:
               url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
               last_err = None
@@ -353,7 +343,6 @@ jobs:
               time.sleep(0.55)
 
           def slice_screenshot_to_jpegs(png_bytes: bytes) -> list[bytes]:
-              """تیکه‌تیکه کردن هوشمند اسکرین‌شات با هم‌پوشانی تا خطی نصفه نشود + کیفیت بالا و حجم کم"""
               img = Image.open(BytesIO(png_bytes)).convert("RGB")
               width, height = img.size
               slice_h = 2200
@@ -378,7 +367,6 @@ jobs:
                   buf = BytesIO()
                   crop.save(buf, format="JPEG", quality=86, optimize=True, progressive=True)
                   data = buf.getvalue()
-                  # اطمینان از زیر ۹ مگابایت بودن برای سقف ۱۰ مگابایتی روبیکا
                   if len(data) > 9 * 1024 * 1024:
                       buf = BytesIO()
                       crop.save(buf, format="JPEG", quality=72, optimize=True)
@@ -387,8 +375,8 @@ jobs:
 
               return results
 
-          # --- توابع کنترل مرورگر ---
           async def dismiss_popups_and_cookies(page) -> None:
+              """کلیک طبیعی روی پذیرفتن همه و مخفی‌سازی امن با CSS بدون دستکاری DOM (جهت جلوگیری از کرش React)"""
               selectors = [
                   "button:has-text('پذیرفتن همه')",
                   "button:has-text('قبول همه')",
@@ -416,10 +404,11 @@ jobs:
                       loc = page.locator(sel).first
                       if await loc.is_visible(timeout=250):
                           await loc.click(timeout=1000)
-                          await page.wait_for_timeout(250)
+                          await page.wait_for_timeout(300)
                   except Exception:
                       pass
 
+              # فقط مخفی‌سازی با CSS (هرگز el.remove() صدا نمی‌زنیم تا React/Next.js کرش نکند)
               try:
                   await page.evaluate("""
                       () => {
@@ -435,7 +424,10 @@ jobs:
                                       cls.includes('cookie') || cls.includes('consent') ||
                                       id.includes('cookie') || id.includes('onetrust')
                                   ) {
-                                      if (txt.length < 750) el.remove();
+                                      if (txt.length < 750) {
+                                          el.style.setProperty('display', 'none', 'important');
+                                          el.style.setProperty('visibility', 'hidden', 'important');
+                                      }
                                   }
                               }
                           });
@@ -478,10 +470,31 @@ jobs:
                           btn = page.locator(sel).first
                           if await btn.is_visible(timeout=300):
                               await btn.click(timeout=1000)
-                              await page.wait_for_timeout(450)
+                              await page.wait_for_timeout(500)
                               break
                       except Exception:
                           pass
+              except Exception:
+                  pass
+
+          async def recover_if_client_error(page) -> None:
+              """اگر صفحه دچار خطای سمت کلاینت React شد، تلاش مجدد یا رفرش انجام می‌دهد"""
+              try:
+                  has_error = await page.evaluate("""
+                      () => {
+                          const txt = document.body ? document.body.innerText : '';
+                          return txt.includes('مشکلی پیش آمده') || txt.includes('یک خطای غیرمنتظره رخ داده است') || txt.includes('Application error');
+                      }
+                  """)
+                  if has_error:
+                      print("   ⚠️ خطای موقت رندر صفحه شناسایی شد؛ در حال تلاش مجدد...")
+                      retry_btn = page.locator("button:has-text('تلاش مجدد')").first
+                      if await retry_btn.is_visible(timeout=400):
+                          await retry_btn.click(timeout=1500)
+                          await page.wait_for_timeout(2000)
+                      else:
+                          await page.reload(wait_until="domcontentloaded", timeout=35000)
+                          await page.wait_for_timeout(2000)
               except Exception:
                   pass
 
@@ -504,23 +517,23 @@ jobs:
                           while (y < h) {
                               y += 750;
                               window.scrollTo(0, y);
-                              await new Promise(r => setTimeout(r, 85));
+                              await new Promise(r => setTimeout(r, 90));
                           }
                       }
                   """)
-                  await page.wait_for_timeout(350)
+                  await page.wait_for_timeout(400)
 
                   clicked = False
                   for sel in more_selectors:
                       try:
                           btn = page.locator(sel).last
-                          if await btn.is_visible(timeout=300):
+                          if await btn.is_visible(timeout=350):
                               prev_h = await page.evaluate("document.body ? document.body.scrollHeight : 0")
                               await btn.scroll_into_view_if_needed()
                               await btn.click(timeout=1500)
                               clicks_done += 1
                               clicked = True
-                              await page.wait_for_timeout(1100)
+                              await page.wait_for_timeout(1300)
                               new_h = await page.evaluate("document.body ? document.body.scrollHeight : 0")
                               if new_h <= prev_h:
                                   clicked = False
@@ -548,40 +561,35 @@ jobs:
 
           async def open_clean_page(context, url: str, expand_clicks: int = 12):
               page = await context.new_page()
-              blocked_hosts = (
-                  "googletagmanager.com", "google-analytics.com", "doubleclick.net",
-                  "googlesyndication.com", "facebook.net", "hotjar.com",
-                  "clarity.ms", "taboola.com", "outbrain.com", "scorecardresearch.com"
-              )
 
+              # فقط استریم‌های سنگین ویدیویی و صوتی را می‌بندیم؛ اسکریپت‌های سایت دست‌نخورده می‌مانند تا React کرش نکند
               async def route_handler(route):
                   req = route.request
                   u = req.url.lower()
-                  if (
-                      req.resource_type == "media"
-                      or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm"))
-                      or any(bh in u for bh in blocked_hosts)
-                  ):
+                  if req.resource_type == "media" or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm")):
                       await route.abort()
                   else:
                       await route.continue_()
 
               await page.route("**/*", route_handler)
               try:
-                  await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                  await page.goto(url, wait_until="domcontentloaded", timeout=40000)
               except PlaywrightTimeoutError:
                   pass
               try:
-                  await page.wait_for_load_state("networkidle", timeout=8000)
+                  await page.wait_for_load_state("networkidle", timeout=10000)
               except PlaywrightTimeoutError:
                   pass
 
-              await page.wait_for_timeout(700)
+              await page.wait_for_timeout(1500)
+              await recover_if_client_error(page)
               await dismiss_popups_and_cookies(page)
               await activate_dark_mode(page)
+              await recover_if_client_error(page)
               clicks = await expand_show_more_and_scroll(page, max_clicks=expand_clicks)
               await dismiss_popups_and_cookies(page)
               await activate_dark_mode(page)
+              await recover_if_client_error(page)
               return page, clicks
 
           async def capture_mhtml_page(context, url: str, out_path: Path, is_main: bool = False, expand_clicks: int = 15):
@@ -623,7 +631,6 @@ jobs:
               try:
                   title = (await page.title() or "").strip()
                   html_src = await page.content()
-                  # برای امنیت، اگر صفحه خیلی خیلی بلند بود حداکثر ارتفاع را روی ۱۵۰۰۰ پیکسل می‌گیریم یا کامل با اسلایس
                   png_bytes = await page.screenshot(full_page=True, type="png")
                   return title, html_src, png_bytes, clicks
               finally:
@@ -844,7 +851,6 @@ jobs:
               date_text = s_now.strftime("%Y/%m/%d - %H:%M")
 
               for part_idx, jpg_data in enumerate(main_slices, 1):
-                  # نام فایل کاملاً خنثی و امن فقط با تاریخ شمسی و ساعت-دقیقه-ثانیه پایانی
                   neutral_name = f"{stamp_main}_{part_idx:02d}.jpg"
                   cap = (
                       f"📅 {date_text}\n"
@@ -855,11 +861,10 @@ jobs:
                   rubika_send_image(jpg_data, neutral_name, cap)
                   total_images_sent += 1
               pages_sent += 1
-              print(f"✅ صفحه اصلی ارسال شد ({len(main_slices)} تصویر با نام {stamp_main}_xx.jpg).")
+              print(f"✅ صفحه اول ارسال شد ({len(main_slices)} تصویر با نام {stamp_main}_xx.jpg | موارد بیشتر: {main_clicks}).")
 
               if is_home:
                   links = extract_homepage_articles(main_html, TARGET_URL)
-                  # اگر لوپ ساعتی است، اخبار تکراری که قبلاً ارسال شده را رد کن (به‌جز صفحات زنده)
                   target_links = []
                   for item in links:
                       is_live_url = "live" in item["url"].lower()
@@ -907,7 +912,6 @@ jobs:
                   f"{loop_note}"
               )
 
-              # به‌روزرسانی وضعیت زمان پایان برای الگوریتم ضدتداخل لوپ
               if LOOP_HOURS > 0 or state.get("enabled"):
                   state["enabled"] = True if LOOP_HOURS > 0 else state.get("enabled", False)
                   if LOOP_HOURS > 0:
@@ -915,7 +919,6 @@ jobs:
                   state["url"] = TARGET_URL
                   state["last_finished_ts"] = time.time()
                   state["last_finished_shamsi"] = end_readable
-                  # نگهداری نهایتاً ۵۰۰ لینک اخیر تا فایل وضعیت سبک بماند
                   state["sent_urls"] = list(sent_urls)[-500:]
                   state_file.parent.mkdir(parents=True, exist_ok=True)
                   state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -976,7 +979,6 @@ jobs:
         if: env.SHOULD_RUN == 'true' && env.RUN_MODE == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
           echo "🚀 در حال انتشار در Releases: $SHAMSI_TAG ..."
           RELEASE_URL=$(gh release create "$SHAMSI_TAG" "$ZIP_FILE" \
@@ -988,20 +990,10 @@ jobs:
           - 💾 **حجم زیپ:** $ZIP_SIZE_MB مگابایت
 
           فایل زیپ را اکسترکت کرده و فایل **\`شروع_اینجا.html\`** را با **Google Chrome** باز کنید.")
-          echo "✅ منتشر شد: $RELEASE_URL"
-          if [ -n "$ISSUE_NUMBER" ]; then
-            gh issue comment "$ISSUE_NUMBER" --body "✅ **بک‌آپ آفلاین (موتور ۱) با موفقیت انجام شد!**
-          - 📅 **تاریخ شمسی:** $SHAMSI_READABLE
-          - 📚 **تعداد صفحات:** $ARTICLES_COUNT
-          - 💾 **حجم فایل زیپ:** $ZIP_SIZE_MB مگابایت
-          - 🔗 **لینک دانلود از Releases:** $RELEASE_URL"
-          fi
+          echo "✅ با موفقیت در بخش Releases منتشر شد: $RELEASE_URL"
 
-      - name: "💾 مرحله ۶ (موتور ۲): ذخیره وضعیت اتوماسیون و گزارش در Issue"
+      - name: "💾 مرحله ۶ (موتور ۲): ذخیره وضعیت اتوماسیون لوپ"
         if: env.SHOULD_RUN == 'true' && env.RUN_MODE == '2'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
           if [ "$SAVE_STATE" = "true" ] && [ -f ".automation/state.json" ]; then
             git config user.name "github-actions[bot]"
@@ -1013,13 +1005,7 @@ jobs:
               git push
             fi
           fi
-          if [ -n "$ISSUE_NUMBER" ]; then
-            gh issue comment "$ISSUE_NUMBER" --body "✅ **ارسال به روبیکا (موتور ۲) با موفقیت انجام شد!**
-          - 🌐 **سایت:** $SITE_HOST
-          - 📅 **زمان پایان:** $END_SHAMSI
-          - 📄 **صفحات ارسالی:** $SENT_PAGES
-          - 🖼️ **مجموع تصاویر ارسالی:** $SENT_IMAGES"
-          fi
+          echo "✅ ارسال به روبیکا و ذخیره وضعیت کامل شد ($SENT_PAGES صفحه | $SENT_IMAGES تصویر)."
 
       - name: "✅ مرحله ۷: پایان موفقیت‌آمیز عملیات"
         if: env.SHOULD_RUN == 'true'
