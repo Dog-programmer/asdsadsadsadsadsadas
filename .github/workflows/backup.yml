@@ -2,7 +2,6 @@ name: "سیستم هوشمند بک‌آپ و ربات روبیکا (نسخه 1.
 
 on:
   schedule:
-    # بررسی سبک ساعتی برای موتور ۱ و موتور ۲
     - cron: "0 * * * *"
   issues:
     types: [opened]
@@ -11,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       manual_command:
-        description: "فرمت: بک-آپ-(لینک1,لینک2) | موتور2: بک-آپ-2-(لینک) | تایم 1 تا 10: -(تایم)-1 | صفحه اول تک: لینک/(اصلی)"
+        description: "فرمت: بک-آپ-2-(لینک1,لینک2/(اصلی))-(تایم)-1"
         required: true
         type: string
         default: "بک-آپ-2-(https://www.iranintl.com/finance,https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=1d,https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=2d,https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=7d,https://www.iranintl.com/fa/liveblog/iran-conflict-december02,https://www.iranintl.com/(اصلی))-(تایم)-1"
@@ -114,7 +113,6 @@ jobs:
                   print(f"⚠️ خطا در ارسال کامنت گیت‌هاب: {e}")
 
           def parse_urls_block(raw_block: str) -> list[dict]:
-              # تفکیک ایمن لینک‌ها بدون شکستن کاماهای داخل Query Parameters
               parts = re.split(r"[\r\n\t]+|(?<=[^\s,،])\s*[,،]\s*(?=https?://|[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})", raw_block.strip())
               results = []
               seen = set()
@@ -122,7 +120,6 @@ jobs:
                   p = p.strip().strip("\"'<>")
                   if not p:
                       continue
-                  # تشخیص دستور (اصلی) جهت عدم پیمایش صفحات داخلی
                   is_single_main = False
                   if "(اصلی)" in p or "اصلی" in p:
                       is_single_main = True
@@ -160,7 +157,7 @@ jobs:
 
           if event_name == "schedule":
               if not state_file.exists():
-                  print("⏸️ فایل کش اتوماسیون وجود ندارد (غیرفعال است). خروج سریع!")
+                  print("⏸️ کش غیرفعال است. خروج سریع!")
                   sys.exit(0)
 
               state = load_state(state_file)
@@ -177,7 +174,6 @@ jobs:
                   if not urls_data:
                       continue
 
-                  # تلورانس ۳۰ دقیقه‌ای جهت جلوگیری از پرش چرخه‌های کران
                   required_wait = (interval_hours * 3600) - 1800
                   elapsed = now_ts - last_started
 
@@ -196,7 +192,6 @@ jobs:
                   })
 
               if not due_tasks:
-                  print("💤 هیچ‌کدام از موتورها در این ساعت آماده اجرا نیستند. خروج سریع!")
                   sys.exit(0)
 
               set_env("SHOULD_RUN", "true")
@@ -217,7 +212,6 @@ jobs:
           if issue_num:
               set_env("TARGET_ISSUE_NUMBER", issue_num)
 
-          # بررسی دستور توقف
           m_stop = re.search(r"بک[\s\-_]*آپ[\s\-_]*توقف(?:\s*\(\s*([^()]+?)\s*\))?|^توقف$", norm_text, re.MULTILINE)
           if m_stop:
               stop_arg = (m_stop.group(1) or "").strip()
@@ -241,7 +235,6 @@ jobs:
               set_env("STOP_TARGETS_TEXT", stop_label)
               sys.exit(0)
 
-          # پارس پرانتزهای تو‌در‌تو جهت استخراج بدون نقص لینک‌ها و پسوند (اصلی)
           tasks_map = {}
           pos = 0
           while pos < len(norm_text):
@@ -301,8 +294,7 @@ jobs:
                   "❌ فرمت دستور صحیح نیست یا آدرسی پیدا نشد!\n"
                   "📌 فرمت‌های مجاز:\n"
                   "• `بک-آپ-(لینک1,لینک2)` ← موتور ۱ (فوری)\n"
-                  "• `بک-آپ-2-(لینک1,لینک2/(اصلی))-(تایم)-1` ← موتور ۲ با لوپ ساعتی و اسکرین تک از صفحه اصلی\n"
-                  "• `بک-آپ-توقف(1,2)` ← توقف و پاک‌سازی کش"
+                  "• `بک-آپ-2-(لینک1,لینک2/(اصلی))-(تایم)-1` ← موتور ۲ با لوپ ساعتی و اسکرین یکپارچه از صفحه اصلی"
               )
               if is_issue:
                   post_issue_comment(issue_num, err_msg)
@@ -328,7 +320,6 @@ jobs:
                       "sent_urls": prev_sent,
                       "last_started_ts": now_ts,
                   }
-              print(f"✅ موتور {eid} تایید شد -> تعداد آدرس‌ها: {len(u_data)} | تایم لوپ: {lh} ساعت")
 
           if any_loop:
               state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -400,7 +391,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq xvfb || true
           fi
 
-      - name: "⚡ مرحله ۵: فاز ۱ (ثبت تصاویر تمیز، کامل و موازی) و فاز ۲ (ارسال پرسرعت به روبیکا)"
+      - name: "⚡ مرحله ۵: فاز ۱ (ثبت تک‌تصویر کامل + حذف کوکی + بیدارباش Lazy Load) و فاز ۲ (ارسال سریع)"
         if: env.SHOULD_RUN == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
@@ -429,7 +420,7 @@ jobs:
 
           import requests
           import jdatetime
-          from PIL import Image, ImageStat
+          from PIL import Image
           from bs4 import BeautifulSoup
           from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
@@ -437,16 +428,15 @@ jobs:
 
           VERSION = "1.0"
           MAX_CONCURRENT_CAPTURE = 2
-          NEWS_VIEWPORT_WIDTH = 860
-          RADAR_VIEWPORT_WIDTH = 1240
+          DESKTOP_VIEWPORT_WIDTH = 1280
           VIEWPORT_HEIGHT = 900
-          DEVICE_SCALE = 2
-          PAGE_SETTLE_WAIT_SEC = 3
+          DEVICE_SCALE = 1.5
+          PAGE_SETTLE_WAIT_SEC = 2
           MAX_NEWS_SLICES = 12
           MAX_ROOT_ARTICLES = 10
           BATCH_SEND_SIZE = 20
           UPLOAD_WORKERS = 4
-          MAX_RUBIKA_IMAGE_BYTES = int(8.4 * 1024 * 1024)
+          MAX_RUBIKA_IMAGE_BYTES = int(8.3 * 1024 * 1024)
 
           RUN_TASKS = json.loads(os.environ.get("RUN_TASKS_JSON", "[]"))
           IS_SCHEDULED = os.environ.get("IS_SCHEDULED_RUN", "false") == "true"
@@ -465,11 +455,6 @@ jobs:
               t_now = datetime.now(ZoneInfo("Asia/Tehran"))
               s_now = jdatetime.datetime.fromgregorian(datetime=t_now)
               return t_now, s_now
-
-          def format_next_run_shamsi(t_base: datetime, hours: int) -> str:
-              next_t = t_base + timedelta(hours=hours)
-              next_s = jdatetime.datetime.fromgregorian(datetime=next_t)
-              return next_s.strftime("%Y/%m/%d - ساعت %H:%M:%S")
 
           def format_size(num_bytes: int) -> str:
               if num_bytes < 1024:
@@ -508,19 +493,6 @@ jobs:
                   pass
               return {"engines": {}}
 
-          def github_reply_issue(text: str):
-              if not (IS_ISSUE_TRIGGER and GITHUB_TOKEN and REPO_FULL and TARGET_ISSUE_NUMBER):
-                  return
-              try:
-                  requests.post(
-                      f"https://api.github.com/repos/{REPO_FULL}/issues/{TARGET_ISSUE_NUMBER}/comments",
-                      json={"body": text},
-                      headers={"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"},
-                      timeout=20,
-                  )
-              except Exception:
-                  pass
-
           def rubika_post(method: str, payload: dict, retries: int = 3, timeout_sec: int = 35) -> dict:
               url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
               last_err = None
@@ -532,15 +504,6 @@ jobs:
                       if isinstance(body, dict) and body.get("status") not in (None, "OK", "ok"):
                           raise RuntimeError(mask_token(f"خطای API روبیکا: {body}"))
                       return body.get("data", body) if isinstance(body, dict) else {}
-                  except requests.exceptions.ReadTimeout as e:
-                      last_err = e
-                      time.sleep(1.2 * attempt)
-                  except requests.exceptions.HTTPError as e:
-                      last_err = e
-                      status_code = e.response.status_code if e.response is not None else 0
-                      if status_code not in (429, 500, 502, 503, 504):
-                          raise RuntimeError(mask_token(f"خطا در متد {method}: {e}"))
-                      time.sleep(2 * attempt)
                   except Exception as e:
                       last_err = e
                       time.sleep(1.2 * attempt)
@@ -582,178 +545,123 @@ jobs:
                   timeout_sec=40,
               )
 
-          def encode_jpeg_within_limit(img: Image.Image, preferred_q: int = 92) -> bytes:
-              for q in (preferred_q, 88, 80, 72):
+          def encode_single_full_image(img: Image.Image) -> bytes:
+              """تبدیل کل صفحه بلند اصلی به دقیقاً ۱ تصویر یکپارچه شفاف و بدون خرد شدن"""
+              w, h = img.size
+              target_w = min(w, 1500)
+              if w > target_w:
+                  target_h = int(h * (target_w / w))
+                  img = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+              for q in (85, 78, 70, 62, 54):
                   buf = BytesIO()
-                  img.save(buf, format="JPEG", quality=q, subsampling=0 if q >= 90 else 2, optimize=True)
+                  img.save(buf, format="JPEG", quality=q, optimize=True)
                   data = buf.getvalue()
                   if len(data) <= MAX_RUBIKA_IMAGE_BYTES:
                       return data
               return data
 
-          def find_best_smart_cut_y(gray_img: Image.Image, y_start: int, target_h: int, min_h: int, max_h: int, dom_info: dict, total_height: int) -> int:
-              win_start = min(y_start + min_h, total_height - 150)
-              win_end = min(y_start + max_h, total_height - 150)
-              ideal_y = min(y_start + target_h, win_end)
-              if win_end <= win_start:
-                  return min(y_start + target_h, total_height)
-
-              w = gray_img.width
-              sample_xs = list(range(int(w * 0.1), int(w * 0.9), 12))
-              px = gray_img.load()
-
-              clean_rows = []
-              for r in range(win_start, win_end + 1, 2):
-                  vals = [px[x, r] for x in sample_xs]
-                  if (max(vals) - min(vals)) <= 12 and (sum(vals) / len(vals)) >= 230:
-                      clean_rows.append(r)
-
-              dom_cuts = [int(c) for c in (dom_info.get("cut_points") or []) if win_start <= int(c) <= win_end]
-              if clean_rows:
-                  return min(clean_rows, key=lambda r: abs(r - ideal_y))
-              if dom_cuts:
-                  return min(dom_cuts, key=lambda dc: abs(dc - ideal_y))
-              return ideal_y
+          def encode_jpeg_within_limit(img: Image.Image, preferred_q: int = 90) -> bytes:
+              for q in (preferred_q, 82, 74, 65):
+                  buf = BytesIO()
+                  img.save(buf, format="JPEG", quality=q, optimize=True)
+                  data = buf.getvalue()
+                  if len(data) <= MAX_RUBIKA_IMAGE_BYTES:
+                      return data
+              return data
 
           def slice_screenshot_smart(png_bytes: bytes, page_kind: str, dom_info: dict) -> list[bytes]:
               img = Image.open(BytesIO(png_bytes)).convert("RGB")
               width, height = img.size
 
-              # شرط حجم قطعی برای رادار جهت تضمین ارسال موفق
+              # برای (اصلی): اکیداً فقط و فقط ۱ تصویر کامل خروجی داده شود
+              if page_kind == "single_main":
+                  return [encode_single_full_image(img)]
+
               if page_kind == "radar":
-                  single_jpg = encode_jpeg_within_limit(img, preferred_q=92)
+                  single_jpg = encode_jpeg_within_limit(img, preferred_q=90)
                   if len(single_jpg) <= MAX_RUBIKA_IMAGE_BYTES and height <= 7500:
                       return [single_jpg]
                   mid_cut = height // 2
                   return [
-                      encode_jpeg_within_limit(img.crop((0, 0, width, mid_cut)), preferred_q=90),
-                      encode_jpeg_within_limit(img.crop((0, mid_cut, width, height)), preferred_q=90),
+                      encode_jpeg_within_limit(img.crop((0, 0, width, mid_cut)), preferred_q=88),
+                      encode_jpeg_within_limit(img.crop((0, mid_cut, width, height)), preferred_q=88),
                   ]
 
               if page_kind == "compact" and height <= 6500:
-                  return [encode_jpeg_within_limit(img, preferred_q=93)]
+                  return [encode_jpeg_within_limit(img, preferred_q=90)]
 
-              # برش مهندسی‌شده بدون دورریز در صفحات بلند
               if height <= 4500:
-                  return [encode_jpeg_within_limit(img, preferred_q=93)]
+                  return [encode_jpeg_within_limit(img, preferred_q=90)]
 
               gray = img.convert("L")
-              slice_target = 3300
+              slice_target = 3400
               min_h = 2000
-              max_h = 4400
+              max_h = 4500
               ranges = []
               y = 0
               while y < height and len(ranges) < MAX_NEWS_SLICES:
                   if (height - y) <= max_h or len(ranges) == MAX_NEWS_SLICES - 1:
                       ranges.append((y, height))
                       break
-                  cut_y = find_best_smart_cut_y(gray, y, slice_target, min_h, max_h, dom_info, height)
-                  cut_y = max(y + 1000, min(cut_y, height))
+                  # محاسبه بهترین برش با توجه به نقاط امن DOM
+                  ideal_y = min(y + slice_target, height)
+                  dom_cuts = [int(c) for c in (dom_info.get("cut_points") or []) if y + min_h <= int(c) <= y + max_h]
+                  cut_y = min(dom_cuts, key=lambda dc: abs(dc - ideal_y)) if dom_cuts else ideal_y
                   ranges.append((y, cut_y))
                   y = cut_y
 
               results = []
               for top, bottom in ranges:
                   crop = img.crop((0, top, width, bottom))
-                  results.append(encode_jpeg_within_limit(crop, preferred_q=93))
+                  results.append(encode_jpeg_within_limit(crop, preferred_q=90))
               return results
 
-          async def is_cloudflare_challenge(page) -> bool:
-              try:
-                  return await page.evaluate("""
-                      () => {
-                          const t = (document.title || '').toLowerCase();
-                          const txt = (document.body ? document.body.innerText : '').toLowerCase();
-                          return t.includes('just a moment') || t.includes('security check') ||
-                                 Boolean(document.querySelector('#challenge-running, #cf-turnstile, iframe[src*="challenges.cloudflare.com"]')) ||
-                                 txt.includes('verify you are human');
-                      }
-                  """)
-              except Exception:
-                  return False
-
-          async def handle_cloudflare_and_antibot(page, url: str) -> None:
-              for _ in range(3):
-                  if not await is_cloudflare_challenge(page):
-                      return
-                  print("   🛡️ چالش کلودفلر شناسایی شد؛ عبور خودکار...")
-                  await page.wait_for_timeout(3500)
+          async def dismiss_cookie_and_popups(page) -> None:
+              """کلیک واقعی و حذف فیزیکی بنر کوکی فارسی و انگلیسی و پاپ‌آپ‌ها"""
+              cookie_selectors = [
+                  "button:has-text('پذیرفتن همه')",
+                  "button:has-text('قبول همه')",
+                  "button:has-text('پذیرش همه')",
+                  "button:has-text('رد کردن همه')",
+                  "button:has-text('موافقم')",
+                  "button:has-text('Accept all')",
+                  "button:has-text('Accept')",
+                  "#onetrust-accept-btn-handler",
+                  "[aria-label*='cookie' i] button",
+              ]
+              for sel in cookie_selectors:
                   try:
-                      iframe_loc = page.locator("iframe[src*='challenges.cloudflare.com'], iframe[title*='Widget']").first
-                      if await iframe_loc.is_visible(timeout=800):
-                          box = await iframe_loc.bounding_box()
-                          if box:
-                              await page.mouse.click(box["x"] + 30, box["y"] + (box["height"] / 2))
-                              await page.wait_for_timeout(4500)
+                      btn = page.locator(sel).first
+                      if await btn.is_visible(timeout=400):
+                          await btn.click(timeout=800)
+                          await page.wait_for_timeout(300)
+                          break
                   except Exception:
                       pass
-                  if not await is_cloudflare_challenge(page):
-                      return
 
-          async def check_css_and_content_health(page) -> dict:
-              try:
-                  return await page.evaluate("""
-                      () => {
-                          const body = document.body;
-                          const readyState = document.readyState;
-                          const scrollH = Math.max(body ? body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
-                          const cssLinks = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
-                          const unloadedCss = cssLinks.filter(l => !l.sheet).length;
-                          const sheetCount = document.styleSheets ? document.styleSheets.length : 0;
-
-                          const charts = Array.from(document.querySelectorAll('svg, canvas')).filter(el => {
-                              const r = el.getBoundingClientRect();
-                              return r.width >= 50 && r.height >= 28;
-                          }).length;
-
-                          let grayPlaceholders = 0;
-                          const mainRoot = document.querySelector('main') || body;
-                          if (mainRoot) {
-                              mainRoot.querySelectorAll('div, span').forEach(el => {
-                                  const st = window.getComputedStyle(el);
-                                  if (st.display === 'none' || st.visibility === 'hidden') return;
-                                  const r = el.getBoundingClientRect();
-                                  if (r.width < 28 || r.height < 10) return;
-                                  const cls = (el.className || '').toString().toLowerCase();
-                                  if (cls.includes('skeleton') || cls.includes('loading') || cls.includes('shimmer')) {
-                                      grayPlaceholders++;
-                                      return;
-                                  }
-                                  const m = (st.backgroundColor || '').match(/\\d+/g);
-                                  if (m && m.length >= 3) {
-                                      const cr = Number(m[0]), cg = Number(m[1]), cb = Number(m[2]);
-                                      if (Math.abs(cr - cg) <= 12 && Math.abs(cg - cb) <= 12 && cr >= 195 && cr <= 249) {
-                                          if (!el.querySelector('svg, canvas, img') && !(el.innerText || '').trim()) {
-                                              grayPlaceholders++;
-                                          }
-                                      }
-                                  }
-                              });
-                          }
-                          return { readyState, scrollH, unloadedCss, sheetCount, charts, spinners: grayPlaceholders };
-                      }
-                  """)
-              except Exception:
-                  return {"readyState": "loading", "scrollH": 0, "unloadedCss": 1, "sheetCount": 0, "charts": 0, "spinners": 1}
-
-          async def wait_until_radar_cards_rendered(page) -> None:
-              total_h = await page.evaluate("Math.max(document.body ? document.body.scrollHeight : 0, 1200)")
-              for cp in (0, int(total_h * 0.35), int(total_h * 0.65), max(0, total_h - 900)):
-                  await page.evaluate(f"window.scrollTo(0, {cp})")
-                  await page.wait_for_timeout(800)
-                  h = await check_css_and_content_health(page)
-                  if h.get("spinners", 1) == 0 and h.get("charts", 0) >= 7:
-                      break
-
-          async def dismiss_popups(page) -> None:
               try:
                   await page.keyboard.press("Escape")
                   await page.evaluate("""
                       () => {
-                          document.querySelectorAll('[role="menu"], [role="listbox"]').forEach(m => m.remove());
-                          document.querySelectorAll('div, section, aside').forEach(el => {
+                          // پاک‌سازی کامل بنرهای کوکی شناور بر اساس متن یا شناسه
+                          const selectors = [
+                              '#onetrust-banner-sdk', '#onetrust-consent-sdk',
+                              '[class*="cookie"]', '[class*="consent"]',
+                              '[id*="cookie"]', '[id*="consent"]',
+                              '[role="dialog"]', '[aria-modal="true"]',
+                              '[role="menu"]', '[role="listbox"]'
+                          ];
+                          selectors.forEach(s => {
+                              document.querySelectorAll(s).forEach(el => el.remove());
+                          });
+
+                          document.querySelectorAll('div, section, aside, footer').forEach(el => {
                               const st = window.getComputedStyle(el);
-                              if (st.position === 'fixed' && (el.innerText || '').toLowerCase().includes('cookie')) {
+                              const txt = (el.innerText || '').toLowerCase();
+                              if ((st.position === 'fixed' || st.position === 'sticky') && (
+                                  txt.includes('کوکی') || txt.includes('cookie') || txt.includes('شخصی‌سازی تجربه')
+                              )) {
                                   el.remove();
                               }
                           });
@@ -762,15 +670,38 @@ jobs:
               except Exception:
                   pass
 
+          async def full_page_lazy_wake_up(page) -> None:
+              """پیمایش پیوسته صفحه جهت لود ۱۰۰٪ تصاویر تنبل و برطرف شدن کادرهای سیاه ویدیوها"""
+              await page.evaluate("""
+                  async () => {
+                      const scrollStep = 800;
+                      const delay = 120;
+                      let y = 0;
+                      const getMaxY = () => Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                      while (y < getMaxY()) {
+                          window.scrollTo(0, y);
+                          await new Promise(r => setTimeout(r, delay));
+                          y += scrollStep;
+                      }
+                      // فعال‌سازی اجباری سورس تصاویر با بارگذاری تاخیری
+                      document.querySelectorAll('img').forEach(im => {
+                          if (im.dataset && im.dataset.src) im.src = im.dataset.src;
+                          im.loading = 'eager';
+                      });
+                      await new Promise(r => setTimeout(r, 600));
+                      window.scrollTo(0, 0);
+                      await new Promise(r => setTimeout(r, 400));
+                  }
+              """)
+
           async def capture_clean_page(context, url: str, domain_lock: asyncio.Lock, page_kind: str):
               async with domain_lock:
                   for attempt in range(1, 3):
                       page = await context.new_page()
-                      vp_w = RADAR_VIEWPORT_WIDTH if page_kind == "radar" else NEWS_VIEWPORT_WIDTH
-                      await page.set_viewport_size({"width": vp_w, "height": VIEWPORT_HEIGHT})
+                      await page.set_viewport_size({"width": DESKTOP_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT})
 
                       try:
-                          # مسدودسازی صحیح و Async استریم‌های ویدیویی
+                          # مسدودسازی ایمن استریم‌ها (بدون بلاک کردن تصاویر پوستر ویدیوها)
                           async def block_media(route):
                               try: await route.abort()
                               except Exception: pass
@@ -781,32 +712,15 @@ jobs:
                           except Exception:
                               await page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
-                          await handle_cloudflare_and_antibot(page, url)
+                          # بیدارباش کامل Lazy Load جهت لود پوسترها و از بین رفتن کادرهای سیاه
+                          await full_page_lazy_wake_up(page)
+                          await dismiss_cookie_and_popups(page)
+                          await page.wait_for_timeout(PAGE_SETTLE_WAIT_SEC * 1000)
+                          await dismiss_cookie_and_popups(page)
 
-                          # بررسی اولیه سلامت؛ رفرش تنها در صورت نیاز
-                          health = await check_css_and_content_health(page)
-                          if health.get("sheetCount", 0) == 0 or (page_kind == "radar" and health.get("spinners", 0) > 0):
-                              print(f"   🔄 بارگذاری مجدد هوشمند جهت دریافت کامل استایل: {url}")
-                              await page.reload(wait_until="domcontentloaded", timeout=30000)
-                              await handle_cloudflare_and_antibot(page, url)
-
-                          await dismiss_popups(page)
-
-                          if page_kind == "radar":
-                              await wait_until_radar_cards_rendered(page)
-                              await page.evaluate("window.scrollTo(0, 0)")
-                              await page.wait_for_timeout(PAGE_SETTLE_WAIT_SEC * 1000)
-                          else:
-                              await page.evaluate("window.scrollTo(0, 800);")
-                              await page.wait_for_timeout(400)
-                              await page.evaluate("window.scrollTo(0, 0);")
-                              await page.wait_for_timeout(1200)
-
-                          await dismiss_popups(page)
                           title = (await page.title() or "").strip()
                           html_src = await page.content() if page_kind == "homepage" else ""
 
-                          # استخراج متادیتا با حداقل ریفلو در DOM
                           dom_info = await page.evaluate("""
                               (scale) => {
                                   const main = document.querySelector('main') || document.body;
@@ -825,7 +739,7 @@ jobs:
                       finally:
                           await page.close()
 
-                  raise RuntimeError(f"خطا در رندر کامل صفحه: {url}")
+                  raise RuntimeError(f"خطا در اسکرین‌شات: {url}")
 
           def extract_homepage_articles(homepage_html: str, base_url: str):
               soup = BeautifulSoup(homepage_html, "html.parser")
@@ -855,7 +769,7 @@ jobs:
               queue_dir.mkdir(parents=True, exist_ok=True)
 
               results_by_engine = {}
-              print(f"⚡ فاز ۱ از ۲ (نسخه {VERSION}): تصویربرداری تمیز، سریع و کامل...")
+              print(f"⚡ فاز ۱: تصویربرداری تمیز و کامل بدون پاپ‌آپ و لود ۱۰۰٪ داده‌ها...")
 
               async with async_playwright() as p:
                   use_headed = bool(os.environ.get("DISPLAY"))
@@ -871,7 +785,7 @@ jobs:
                       color_scheme="light",
                       locale="fa-IR",
                       timezone_id="Asia/Tehran",
-                      viewport={"width": NEWS_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+                      viewport={"width": DESKTOP_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
                       device_scale_factor=DEVICE_SCALE,
                   )
 
@@ -881,15 +795,11 @@ jobs:
                   async def run_engine_task(task: dict):
                       eid = task["engine_id"]
                       urls_data = task["urls_data"]
-                      loop_hours = int(task["loop_hours"] or 0)
                       eng_state = state["engines"].get(eid) or {}
-                      # حفظ دائمی سوابق ارسال‌های قبلی
                       sent_urls = set(eng_state.get("sent_urls", []))
                       queue_items = []
-                      total_bytes = 0
 
                       async def save_page_shots(url_item: dict, label_title: str, url_order: int, sub_order: int, record_sent: bool = True):
-                          nonlocal total_bytes
                           url = url_item["url"]
                           is_single = url_item.get("single", False)
                           p_kind = classify_page_kind(url, is_single)
@@ -909,7 +819,6 @@ jobs:
                                   fpath = queue_dir / f"e{eid}_{url_order:03d}_{sub_order:04d}_{idx_p:02d}.jpg"
                                   fpath.write_bytes(jpg_data)
                                   sz = len(jpg_data)
-                                  total_bytes += sz
                                   saved_files.append({
                                       "path": str(fpath),
                                       "neutral_name": f"{stamp}_m{eid}_{url_order:02d}_{idx_p:02d}.jpg",
@@ -922,7 +831,7 @@ jobs:
                               if record_sent:
                                   sent_urls.add(url)
 
-                              print(f"   ✅ [موتور {eid} | لینک {url_order}] دریافت شد: {final_title[:45]} ({len(saved_files)} قطعه)")
+                              print(f"   ✅ [موتور {eid} | لینک {url_order}] آماده شد: {final_title[:45]} ({len(saved_files)} تصویر)")
                               return {
                                   "sort_key": (url_order, sub_order),
                                   "engine_id": eid,
@@ -942,7 +851,7 @@ jobs:
                           local_items = []
 
                           if p_kind == "homepage":
-                              print(f"🌐 [موتور {eid} | {u_idx}/{len(urls_data)}] خزش صفحه اصلی: {target}")
+                              print(f"🌐 [موتور {eid} | بخش {u_idx}/{len(urls_data)}] صفحه اصلی و اخبار داخلی: {target}")
                               try:
                                   home_res = await save_page_shots(target_item, "صفحه اصلی", u_idx, 0, record_sent=False)
                                   links = extract_homepage_articles(home_res["html"], target)
@@ -956,11 +865,11 @@ jobs:
                                   for sr in sub_res:
                                       if isinstance(sr, dict): local_items.append(sr)
                               except Exception as e:
-                                  print(f"   ❌ خطا در صفحه اصلی: {e}")
+                                  print(f"   ❌ خطا: {e}")
                           else:
-                              # حالت اسکرین‌شات تک (مانند پسوند اختصاصی (اصلی) یا رادار یا گزارش‌ها)
-                              label = "صفحه اصلی (کامل)" if is_single else "گزارش"
-                              print(f"🎯 [موتور {eid} | {u_idx}/{len(urls_data)}] اسکرین‌شات مستقیم ({p_kind}): {target}")
+                              # حالت اسکرین‌شات یک‌تکه و کامل برای (اصلی)
+                              label = "صفحه اصلی کامل" if is_single else "گزارش"
+                              print(f"🎯 [موتور {eid} | بخش {u_idx}/{len(urls_data)}] ثبت مستقیم و کامل ({p_kind}): {target}")
                               try:
                                   res = await save_page_shots(target_item, label, u_idx, 0, record_sent=False)
                                   res["html"] = ""
@@ -1016,7 +925,7 @@ jobs:
                           f"📁 بخش {u_order} از {total_links} | موتور {eid}\n"
                           f"🏷️ عنوان: {album_title}\n"
                           f"🌐 آدرس: {root_url}\n"
-                          f"🖼️ تصاویر: {album_total}\n"
+                          f"🖼️ تعداد تصاویر: {album_total}\n"
                           f"📅 {album_items[0]['date_text']}"
                       )
                       img_idx = 0
@@ -1049,10 +958,8 @@ jobs:
                               pending_headers[alb_id] = j["header_text"]
 
                           if not fid:
-                              print(f"   ⚠️ خطا در آپلود {j['file']['neutral_name']}: {err}")
                               continue
 
-                          # ارسال قطعی سرآلبوم حتی اگر فایل اول خطا داده باشد
                           if alb_id in pending_headers:
                               try:
                                   rubika_send_message(pending_headers.pop(alb_id))
@@ -1063,9 +970,7 @@ jobs:
                               rubika_send_uploaded_file(fid, j["caption"])
                               sent_imgs += 1
                               sent_bytes += sz
-                              print(f"   📨 ارسال شد: {j['file']['neutral_name']}")
-                          except Exception as e:
-                              print(f"   ⚠️ خطا در ارسال: {e}")
+                          except Exception: pass
                           time.sleep(0.12)
 
                   t_end, s_end = now_shamsi()
@@ -1098,7 +1003,6 @@ jobs:
               )
               try: rubika_send_message(final_report)
               except Exception: pass
-              if IS_ISSUE_TRIGGER: github_reply_issue(final_report)
 
           res_by_eng, st, st_file, eng_name = asyncio.run(phase1_capture_all())
           phase2_send_all_fast(res_by_eng, st, st_file, eng_name)
