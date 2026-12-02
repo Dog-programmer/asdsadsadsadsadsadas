@@ -1,1 +1,474 @@
+name: "بک‌آپ کامل سایت (نسخه 1.0)"
 
+env:
+  # ===================================================================
+  # 👇 آدرس سایت مورد نظر را فقط در این خط وارد کنید:
+  TARGET_URL: "https://www.iranintl.com/"
+  # ===================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      custom_url:
+        description: "آدرس موقت سایت (اختیاری - خالی بماند از آدرس اصلی فایل استفاده می‌شود)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  offline-backup:
+    name: "اجرای بک‌آپ نسخه 1.0"
+    runs-on: ubuntu-latest
+    # حداکثر زمان امنیتی ۵ ساعت (به محض اتمام کار، سریع خاموش می‌شود)
+    timeout-minutes: 300
+
+    steps:
+      - name: "📥 مرحله ۱: دریافت فایل‌های مخزن"
+        uses: actions/checkout@v4
+
+      - name: "🐍 مرحله ۲: آماده‌سازی پایتون"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "📦 مرحله ۳: نصب کتابخانه‌ها و مرورگر کروم"
+        run: |
+          echo "⏳ در حال نصب کتابخانه‌های پایتون و مرورگر Chromium..."
+          pip install --quiet playwright jdatetime beautifulsoup4 tzdata
+          playwright install --with-deps chromium
+          echo "✅ نصب مرورگر و پیش‌نیازها با موفقیت تمام شد."
+
+      - name: "🌐 مرحله ۴: اجرای ربات بک‌آپ‌گیر آفلاین (نسخه 1.0)"
+        env:
+          ACTIVE_URL: ${{ github.event.inputs.custom_url || env.TARGET_URL }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u - << 'PYTHON_EOF'
+          import os
+          import re
+          import sys
+          import html
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse, quote
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          import jdatetime
+          from bs4 import BeautifulSoup
+          from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+          VERSION = "1.0"
+          TARGET_URL = os.environ.get("ACTIVE_URL", "").strip()
+          if not TARGET_URL:
+              print("❌ خطا: آدرس سایت (TARGET_URL) خالی است!")
+              sys.exit(1)
+
+          if not TARGET_URL.startswith(("http://", "https://")):
+              TARGET_URL = "https://" + TARGET_URL
+
+          tehran_now = datetime.now(ZoneInfo("Asia/Tehran"))
+          shamsi_now = jdatetime.datetime.fromgregorian(datetime=tehran_now)
+          shamsi_tag = shamsi_now.strftime("%Y-%m-%d_%H-%M-%S")
+          shamsi_readable = shamsi_now.strftime("%Y/%m/%d - ساعت %H:%M")
+
+          parsed_root = urlparse(TARGET_URL)
+          site_host = parsed_root.netloc.replace("www.", "")
+          safe_host = re.sub(r"[^a-zA-Z0-9.-]+", "_", site_host)
+
+          work_dir = Path("backup_output")
+          articles_dir = work_dir / "articles"
+          articles_dir.mkdir(parents=True, exist_ok=True)
+
+          print("============================================================")
+          print(f"🚀 شروع عملیات بک‌آپ کامل آفلاین | نسخه {VERSION}")
+          print(f"🌐 سایت هدف: {TARGET_URL}")
+          print(f"📅 تاریخ شمسی اجرا: {shamsi_readable}")
+          print("============================================================")
+
+          def normalize_netloc(netloc: str) -> str:
+              return netloc.lower().removeprefix("www.")
+
+          def sanitize_filename(text: str, max_len: int = 70) -> str:
+              cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", text)
+              cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+              if not cleaned:
+                  cleaned = "news_article"
+              return cleaned[:max_len].rstrip("._ ")
+
+          def dismiss_popups_and_cookies(page) -> None:
+              """بستن بنرهای کوکی و پاپ‌آپ‌های تبلیغاتی رایج"""
+              selectors = [
+                  "#onetrust-accept-btn-handler",
+                  "button#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+                  "button[aria-label*='Accept' i]",
+                  "button[aria-label*='Close' i]",
+                  "button[aria-label*='بستن']",
+                  "button:has-text('Accept All')",
+                  "button:has-text('Accept all')",
+                  "button:has-text('Accept')",
+                  "button:has-text('I Agree')",
+                  "button:has-text('Allow all')",
+                  "button:has-text('Got it')",
+                  "button:has-text('قبول')",
+                  "button:has-text('می‌پذیرم')",
+                  "button:has-text('موافقم')",
+                  "button:has-text('پذیرش')",
+                  "button:has-text('تایید')",
+                  "button:has-text('بستن')",
+                  "[class*='cookie'] button",
+                  "[id*='cookie'] button",
+                  "[class*='consent'] button",
+                  "[class*='modal'] button[class*='close' i]",
+                  "[class*='popup'] button[class*='close' i]",
+              ]
+              for sel in selectors:
+                  try:
+                      loc = page.locator(sel).first
+                      if loc.is_visible(timeout=400):
+                          loc.click(timeout=1200)
+                          page.wait_for_timeout(300)
+                  except Exception:
+                      pass
+
+              try:
+                  page.evaluate("""
+                      () => {
+                          document.documentElement.style.colorScheme = 'dark';
+                          const killSelectors = [
+                              '[id*="onetrust"]', '[class*="cookie-banner"]',
+                              '[class*="fc-consent"]', '.tp-modal', '.tp-backdrop'
+                          ];
+                          killSelectors.forEach(s => {
+                              document.querySelectorAll(s).forEach(el => el.remove());
+                          });
+                      }
+                  """)
+              except Exception:
+                  pass
+
+          def scroll_full_page(page) -> None:
+              """اسکرول تدریجی صفحه برای لود کامل تصاویر و مطالب"""
+              try:
+                  page.evaluate("""
+                      async () => {
+                          await new Promise((resolve) => {
+                              let totalHeight = 0;
+                              const distance = 500;
+                              let steps = 0;
+                              const timer = setInterval(() => {
+                                  const scrollHeight = document.body ? document.body.scrollHeight : 0;
+                                  window.scrollBy(0, distance);
+                                  totalHeight += distance;
+                                  steps++;
+                                  if (totalHeight >= scrollHeight || steps > 60) {
+                                      clearInterval(timer);
+                                      window.scrollTo(0, 0);
+                                      resolve();
+                                  }
+                              }, 180);
+                          });
+                      }
+                  """)
+                  page.wait_for_timeout(1200)
+              except Exception:
+                  pass
+
+          def load_and_capture_mhtml(context, url: str, output_path: Path, is_homepage: bool = False):
+              """باز کردن صفحه در حالت تاریک، حذف تبلیغات، لود کامل و ذخیره به فرمت MHTML"""
+              page = context.new_page()
+              cdp = None
+              html_content = ""
+              page_title = ""
+
+              def route_handler(route):
+                  req = route.request
+                  u = req.url.lower()
+                  if req.resource_type == "media" or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm")):
+                      route.abort()
+                  else:
+                      route.continue_()
+
+              try:
+                  page.route("**/*", route_handler)
+                  try:
+                      page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                  except PlaywrightTimeoutError:
+                      print("   ⚠️ زمان لود اولیه طولانی شد، ادامه با محتوای بارگذاری‌شده...")
+
+                  try:
+                      page.wait_for_load_state("networkidle", timeout=15000)
+                  except PlaywrightTimeoutError:
+                      pass
+
+                  page.wait_for_timeout(1500)
+                  dismiss_popups_and_cookies(page)
+                  scroll_full_page(page)
+                  dismiss_popups_and_cookies(page)
+
+                  try:
+                      page.wait_for_load_state("networkidle", timeout=8000)
+                  except PlaywrightTimeoutError:
+                      pass
+
+                  page_title = (page.title() or "").strip()
+                  if is_homepage:
+                      html_content = page.content()
+
+                  cdp = context.new_cdp_session(page)
+                  snapshot = cdp.send("Page.captureSnapshot", {"format": "mhtml"})
+                  mhtml_data = snapshot.get("data", "")
+
+                  if not mhtml_data:
+                      raise RuntimeError("خروجی MHTML خالی بود.")
+
+                  output_path.write_text(mhtml_data, encoding="utf-8")
+                  return True, page_title, html_content
+              finally:
+                  if cdp:
+                      try:
+                          cdp.detach()
+                      except Exception:
+                          pass
+                  try:
+                      page.close()
+                  except Exception:
+                      pass
+
+          def extract_homepage_articles(homepage_html: str, base_url: str):
+              """استخراج فقط لینک مقالات و خبرهای موجود در صفحه اصلی"""
+              soup = BeautifulSoup(homepage_html, "html.parser")
+              root_netloc = normalize_netloc(urlparse(base_url).netloc)
+
+              ignore_prefixes = (
+                  "/login", "/signin", "/signup", "/register", "/search",
+                  "/about", "/contact", "/privacy", "/terms", "/cookies",
+                  "/live", "/tv", "/radio", "/programs", "/schedule",
+                  "/tag/", "/tags/", "/category/", "/author/", "/en", "/ar"
+              )
+              ignore_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".mp4", ".mp3", ".zip")
+
+              container = soup.find("main") or soup.body or soup
+              candidates = []
+              seen_urls = set()
+
+              for a in container.find_all("a", href=True):
+                  if a.find_parent(["nav", "footer"]):
+                      continue
+
+                  raw_href = a["href"].strip()
+                  if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                      continue
+
+                  full_url = urljoin(base_url, raw_href)
+                  parsed = urlparse(full_url)
+                  clean_url = parsed._replace(fragment="").geturl()
+
+                  if parsed.scheme not in ("http", "https"):
+                      continue
+                  if normalize_netloc(parsed.netloc) != root_netloc:
+                      continue
+
+                  path_lower = parsed.path.lower().rstrip("/")
+                  if not path_lower or path_lower == urlparse(base_url).path.lower().rstrip("/"):
+                      continue
+                  if any(path_lower.endswith(ext) for ext in ignore_exts):
+                      continue
+                  if any(path_lower == p or path_lower.startswith(p + "/") for p in ignore_prefixes):
+                      continue
+
+                  text = " ".join(a.get_text(" ", strip=True).split())
+                  in_article_box = a.find_parent(["article", "h1", "h2", "h3", "h4"]) is not None
+                  looks_like_dated_article = bool(re.search(r"/\d{6,}", path_lower)) or path_lower.count("/") >= 2
+
+                  if len(text) < 12 and not (in_article_box and looks_like_dated_article):
+                      continue
+
+                  if not text:
+                      text = path_lower.split("/")[-1] or "مقاله"
+
+                  if clean_url not in seen_urls:
+                      seen_urls.add(clean_url)
+                      candidates.append({"url": clean_url, "title": text})
+
+              return candidates
+
+          def build_offline_index(index_path: Path, homepage_file: str, saved_articles: list):
+              """ساخت صفحه فهرست آفلاین با تم تاریک برای دسترسی سریع با یک کلیک"""
+              cards_html = []
+              for idx, item in enumerate(saved_articles, 1):
+                  safe_title = html.escape(item["title"])
+                  rel_href = quote(f"articles/{item['filename']}")
+                  cards_html.append(
+                      f'<a class="card" href="{rel_href}" data-title="{safe_title.lower()}">'
+                      f'<span class="num">{idx}</span>'
+                      f'<span class="title">{safe_title}</span>'
+                      f'</a>'
+                  )
+
+              all_cards = "\n".join(cards_html) if cards_html else '<p class="empty">مقاله‌ای ذخیره نشد.</p>'
+              lines = [
+                  '<!DOCTYPE html>',
+                  '<html lang="fa" dir="rtl">',
+                  '<head>',
+                  '  <meta charset="UTF-8" />',
+                  '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+                  f'  <title>آرشیو آفلاین - {html.escape(site_host)} ({shamsi_readable})</title>',
+                  '  <style>',
+                  '    :root { color-scheme: dark; }',
+                  '    * { box-sizing: border-box; }',
+                  '    body { margin: 0; font-family: Tahoma, Vazirmatn, sans-serif; background: #0b1020; color: #e5e7eb; line-height: 1.7; padding: 20px; }',
+                  '    .wrap { max-width: 980px; margin: 0 auto; }',
+                  '    .header { background: #131b33; border: 1px solid #243055; border-radius: 14px; padding: 20px; margin-bottom: 18px; }',
+                  '    h1 { margin: 0 0 8px; font-size: 20px; color: #ffffff; }',
+                  '    .meta { font-size: 13px; color: #9ca3af; margin-bottom: 14px; }',
+                  '    .btn-home { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; padding: 10px 18px; border-radius: 10px; font-size: 14px; font-weight: bold; }',
+                  '    .btn-home:hover { background: #1d4ed8; }',
+                  '    .search { width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #2d3b66; background: #11182c; color: #fff; font-size: 14px; margin-bottom: 16px; outline: none; }',
+                  '    .list { display: grid; gap: 10px; }',
+                  '    .card { display: flex; align-items: center; gap: 12px; text-decoration: none; background: #131b33; border: 1px solid #222e52; border-radius: 10px; padding: 12px 14px; color: #f3f4f6; transition: 0.15s; }',
+                  '    .card:hover { border-color: #3b82f6; background: #182342; }',
+                  '    .num { min-width: 30px; height: 30px; border-radius: 8px; background: #1f2d52; color: #93c5fd; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: bold; }',
+                  '    .title { font-size: 15px; }',
+                  '  </style>',
+                  '</head>',
+                  '<body>',
+                  '  <div class="wrap">',
+                  '    <div class="header">',
+                  f'      <h1>📰 آرشیو آفلاین {html.escape(site_host)} (نسخه {VERSION})</h1>',
+                  f'      <div class="meta">📅 تاریخ بک‌آپ: {html.escape(shamsi_readable)} | 📚 تعداد مقالات صفحه اصلی: {len(saved_articles)}</div>',
+                  f'      <a class="btn-home" href="{quote(homepage_file)}">🏠 باز کردن صفحه اصلی کامل سایت</a>',
+                  '    </div>',
+                  '    <input class="search" id="searchBox" type="text" placeholder="🔍 جستجو در تیتر اخبار آفلاین..." oninput="filterCards()" />',
+                  '    <div class="list" id="articleList">',
+                  f'      {all_cards}',
+                  '    </div>',
+                  '  </div>',
+                  '  <script>',
+                  '    function filterCards() {',
+                  '      const q = document.getElementById("searchBox").value.trim().toLowerCase();',
+                  '      document.querySelectorAll("#articleList .card").forEach(el => {',
+                  '        const t = el.getAttribute("data-title") || "";',
+                  '        el.style.display = t.includes(q) ? "flex" : "none";',
+                  '      });',
+                  '    }',
+                  '  </script>',
+                  '</body>',
+                  '</html>',
+              ]
+              index_path.write_text("\n".join(lines), encoding="utf-8")
+
+          saved_articles = []
+          homepage_filename = "00_صفحه_اصلی.mhtml"
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  headless=True,
+                  args=[
+                      "--disable-blink-features=AutomationControlled",
+                      "--no-sandbox",
+                      "--disable-dev-shm-usage",
+                  ],
+              )
+              context = browser.new_context(
+                  color_scheme="dark",
+                  locale="fa-IR",
+                  timezone_id="Asia/Tehran",
+                  viewport={"width": 1366, "height": 900},
+                  user_agent=(
+                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/131.0.0.0 Safari/537.36"
+                  ),
+              )
+              context.add_init_script(
+                  "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+              )
+
+              print("🌐 [۱/۳] در حال بارگذاری صفحه اصلی (تم تاریک + بستن تبلیغات و کوکی)...")
+              ok, home_title, home_html = load_and_capture_mhtml(
+                  context, TARGET_URL, work_dir / homepage_filename, is_homepage=True
+              )
+              if not ok or not home_html:
+                  print("❌ خطا: دریافت صفحه اصلی موفقیت‌آمیز نبود.")
+                  browser.close()
+                  sys.exit(1)
+
+              print(f"✅ صفحه اصلی ذخیره شد: {homepage_filename} ({home_title[:60]})")
+
+              print("🔍 [۲/۳] در حال استخراج لیست مقالات موجود در صفحه اصلی...")
+              article_links = extract_homepage_articles(home_html, TARGET_URL)
+              total_found = len(article_links)
+              print(f"📌 تعداد {total_found} مقاله در صفحه اصلی شناسایی شد.")
+
+              print("📰 [۳/۳] شروع بک‌آپ کامل آفلاین تک‌تک مقالات صفحه اصلی...")
+              for idx, item in enumerate(article_links, 1):
+                  url = item["url"]
+                  title = item["title"]
+                  fname = f"{idx:03d}_{sanitize_filename(title)}.mhtml"
+                  out_file = articles_dir / fname
+
+                  print(f"   [{idx}/{total_found}] ⏳ دریافت: {title[:65]}...")
+                  try:
+                      success, page_title, _ = load_and_capture_mhtml(context, url, out_file, is_homepage=False)
+                      if success:
+                          final_title = page_title if len(page_title) > len(title) and "404" not in page_title else title
+                          saved_articles.append({"title": final_title, "filename": fname, "url": url})
+                          size_kb = out_file.stat().st_size // 1024
+                          print(f"   [{idx}/{total_found}] ✅ ذخیره شد ({size_kb} کیلوبایت)")
+                  except Exception as e:
+                      print(f"   [{idx}/{total_found}] ⚠️ خطا در این مقاله (رد شد): {e}")
+
+              browser.close()
+
+          print("🗂️ در حال ساخت صفحه فهرست آفلاین (START_HERE.html)...")
+          build_offline_index(work_dir / "START_HERE.html", homepage_filename, saved_articles)
+
+          zip_filename = f"backup_{safe_host}_{shamsi_tag}.zip"
+          zip_path = Path(zip_filename)
+          print(f"🗜️ در حال فشرده‌سازی کل بک‌آپ در فایل {zip_filename} ...")
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for file_path in sorted(work_dir.rglob("*")):
+                  if file_path.is_file():
+                      zf.write(file_path, arcname=file_path.relative_to(work_dir))
+
+          zip_size_mb = round(zip_path.stat().st_size / (1024 * 1024), 2)
+          print("============================================================")
+          print("✅ بک‌آپ با موفقیت آماده شد!")
+          print(f"📦 نام فایل زیپ: {zip_filename} ({zip_size_mb} مگابایت)")
+          print(f"📚 تعداد کل مقالات ذخیره‌شده: {len(saved_articles)} از {total_found}")
+          print("============================================================")
+
+          github_env = os.environ.get("GITHUB_ENV")
+          if github_env:
+              with open(github_env, "a", encoding="utf-8") as ef:
+                  ef.write(f"ZIP_FILE={zip_filename}\n")
+                  ef.write(f"SHAMSI_TAG=backup-{shamsi_tag}\n")
+                  ef.write(f"SHAMSI_READABLE={shamsi_readable}\n")
+                  ef.write(f"ARTICLES_COUNT={len(saved_articles)}\n")
+                  ef.write(f"ZIP_SIZE_MB={zip_size_mb}\n")
+                  ef.write(f"SITE_HOST={site_host}\n")
+          PYTHON_EOF
+
+      - name: "☁️ مرحله ۵: انتشار فایل زیپ در بخش Releases گیت‌هاب"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "🚀 در حال ساخت Release جدید با تاریخ شمسی: $SHAMSI_TAG ..."
+          gh release create "$SHAMSI_TAG" "$ZIP_FILE" \
+            --title "بک‌آپ $SITE_HOST | $SHAMSI_READABLE (نسخه 1.0)" \
+            --notes "📦 **بک‌آپ کامل آفلاین سایت (نسخه 1.0)**
+          - 🌐 **آدرس سایت:** ${{ github.event.inputs.custom_url || env.TARGET_URL }}
+          - 📅 **تاریخ و ساعت شمسی:** $SHAMSI_READABLE
+          - 📰 **تعداد مقالات صفحه اصلی ذخیره‌شده:** $ARTICLES_COUNT مقاله
+          - 💾 **حجم فایل زیپ:** $ZIP_SIZE_MB مگابایت
+
+          **روش استفاده آفلاین:**
+          فایل زیپ را دانلود و Extract کنید، سپس فایل \`START_HERE.html\` یا \`00_صفحه_اصلی.mhtml\` را با مرورگر **Google Chrome** باز کنید."
+          echo "✅ فایل زیپ با موفقیت در بخش Releases منتشر شد!"
+
+      - name: "✅ مرحله ۶: پایان موفقیت‌آمیز عملیات"
+        run: |
+          echo "🎉 تمام مراحل نسخه 1.0 با موفقیت انجام شد. تیک سبز!"
