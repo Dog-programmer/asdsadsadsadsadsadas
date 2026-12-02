@@ -1,0 +1,31 @@
+{
+  "main_engine": {
+    "enabled": true,
+    "interval_hours": 5,
+    "urls_data": [
+      {
+        "url": "https://www.iranintl.com/",
+        "crawl": false
+      },
+      {
+        "url": "https://www.iranintl.com/finance",
+        "crawl": false
+      },
+      {
+        "url": "https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=1d",
+        "crawl": false
+      },
+      {
+        "url": "https://radar.cloudflare.com/traffic/ir?dateRange=1d",
+        "crawl": false
+      },
+      {
+        "url": "https://radar.cloudflare.com/ai-insights?dateRange=1d",
+        "crawl": false
+      }
+    ],
+    "sent_urls": [],
+    "last_started_ts": 1796255790.2604272,
+    "last_finished_shamsi": "1405/09/12 - ساعت 03:26:30"
+  }
+}
