@@ -439,7 +439,7 @@ jobs:
           fi
           echo "✅ نصب موتور Google Chrome و ابزارها با موفقیت انجام شد."
 
-      - name: "⚡ مرحله ۵: فاز ۱ (لود کامل ۱۰ ثانیه‌ای + اسکرین‌شات هوشمند) و فاز ۲ (آلبوم مجزا + ارسال ۲۰تایی)"
+      - name: "⚡ مرحله ۵: فاز ۱ (جمع‌آوری کامل با صبر ۱۰ ثانیه + چک CSS) و فاز ۲ (ارسال یکجا به روبیکا)"
         if: env.SHOULD_RUN == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
@@ -460,6 +460,7 @@ jobs:
           import asyncio
           from io import BytesIO
           from pathlib import Path
+          from collections import defaultdict
           from urllib.parse import urljoin, urlparse
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
@@ -473,14 +474,15 @@ jobs:
           Image.MAX_IMAGE_PIXELS = None
 
           VERSION = "1.0"
-          MAX_CONCURRENT_CAPTURE = 3
-          VIEWPORT_WIDTH = 860
+          MAX_CONCURRENT_CAPTURE = 2
+          NEWS_VIEWPORT_WIDTH = 860
+          RADAR_VIEWPORT_WIDTH = 1240
           VIEWPORT_HEIGHT = 900
-          DEVICE_SCALE = 2  # عرض خروجی واقعی ۱۷۲۰ پیکسل با وضوح Retina
-          PAGE_SETTLE_WAIT_SEC = 10  # صبر ۱۰ ثانیه‌ای پیش از هر اسکرین‌شات جهت لود کامل تصاویر و نمودارها
-          LIVEBLOG_MAX_POSTS = 20  # سقف ۲۰ ردیف خبر برای صفحات خبر لحظه‌ای
-          MAX_ROOT_ARTICLES = 20  # سقف مقالات استخراج‌شده در صفحه اول سایت
-          BATCH_SEND_SIZE = 20  # ارسال در بسته‌های ۲۰تایی سریع
+          DEVICE_SCALE = 2
+          PAGE_SETTLE_WAIT_SEC = 10  # صبر اجباری ۱۰ ثانیه پیش از هر اسکرین‌شات
+          MAX_NEWS_SLICES = 5        # سقف ۵ اسکرین‌شات برای صفحات خبری بلند / liveblog
+          MAX_ROOT_ARTICLES = 10     # سقف مقالات استخراجی از صفحه اول
+          BATCH_SEND_SIZE = 20       # مکث کوتاه پس از هر بسته ۲۰تایی
           MAX_RUBIKA_IMAGE_BYTES = int(8.6 * 1024 * 1024)
 
           RUN_TASKS = json.loads(os.environ.get("RUN_TASKS_JSON", "[]"))
@@ -517,9 +519,6 @@ jobs:
           def normalize_netloc(netloc: str) -> str:
               return netloc.lower().removeprefix("www.")
 
-          def is_root_homepage(url: str) -> bool:
-              return urlparse(url).path.strip("/") == ""
-
           def classify_page_kind(url: str) -> str:
               low = url.lower()
               parsed = urlparse(low)
@@ -528,6 +527,8 @@ jobs:
                   return "radar"
               if "/liveblog" in low or path == "live" or path.endswith("/live"):
                   return "liveblog"
+              if any(k in path for k in ("finance", "market", "economy", "currency", "gold", "dollar", "crypto", "bourse")):
+                  return "compact"
               if not path:
                   return "homepage"
               return "section"
@@ -560,7 +561,7 @@ jobs:
               except Exception as e:
                   print(f"⚠️ خطا در ارسال ریپلای به Issue: {e}")
 
-          # --- توابع رسمی API روبیکا (v3) با جلوگیری از ارسال تکراری ---
+          # --- توابع رسمی API روبیکا (v3) با جلوگیری قطعی از ارسال تکراری ---
           def rubika_post(method: str, payload: dict, retries: int = 3, timeout_sec: int = 35, allow_retry_on_read_timeout: bool = True) -> dict:
               url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
               last_err = None
@@ -574,7 +575,6 @@ jobs:
                       return body.get("data", body) if isinstance(body, dict) else {}
                   except requests.exceptions.ReadTimeout as e:
                       last_err = e
-                      # در متد sendFile اگر سرور پیام را گرفته باشد و فقط پاسخ دیر شود، ارسال مجدد باعث عکس تکراری می‌شود
                       if not allow_retry_on_read_timeout:
                           print(f"⚠️ تایم‌اوت پاسخ در {method} (برای جلوگیری از ارسال تصویر تکراری تکرار نشد): {e}")
                           return {}
@@ -590,8 +590,9 @@ jobs:
                       time.sleep(2 * attempt)
               raise RuntimeError(f"خطا در متد {method}: {last_err}")
 
-          def rubika_send_message(text: str):
-              rubika_post("sendMessage", {"chat_id": RUBIKA_CHAT_ID, "text": text[:3900]}, retries=3, timeout_sec=30)
+          def rubika_send_message(text: str) -> str:
+              data = rubika_post("sendMessage", {"chat_id": RUBIKA_CHAT_ID, "text": text[:3900]}, retries=3, timeout_sec=30)
+              return str(data.get("message_id", "") or "") if isinstance(data, dict) else ""
 
           def rubika_send_image(jpg_bytes: bytes, neutral_filename: str, caption: str):
               req_data = rubika_post("requestSendFile", {"type": "Image"}, retries=3, timeout_sec=30)
@@ -633,7 +634,7 @@ jobs:
                   allow_retry_on_read_timeout=False,
               )
 
-          # --- الگوریتم تشخیص تصویر سفید/خالی و برش هوشمند روی مرز کارت‌ها ---
+          # --- تشخیص تصویر سفید/خالی و برش هوشمند ---
           def analyze_image_blankness(img: Image.Image) -> tuple[bool, float, float]:
               thumb = img.convert("L").resize((240, max(240, min(900, int(240 * img.height / max(img.width, 1))))))
               hist = thumb.histogram()
@@ -647,12 +648,13 @@ jobs:
               img = Image.open(BytesIO(png_bytes))
               return analyze_image_blankness(img)
 
-          def encode_jpeg_within_limit(img: Image.Image, preferred_q: int = 94) -> bytes:
-              for q in (preferred_q, 88, 82):
+          def encode_jpeg_within_limit(img: Image.Image, preferred_q: int = 93) -> bytes:
+              data = b""
+              for q in (preferred_q, 88, 82, 75):
                   buf = BytesIO()
                   img.save(buf, format="JPEG", quality=q, subsampling=0 if q >= 90 else 2, optimize=True)
                   data = buf.getvalue()
-                  if len(data) <= MAX_RUBIKA_IMAGE_BYTES or q == 82:
+                  if len(data) <= MAX_RUBIKA_IMAGE_BYTES:
                       return data
               return data
 
@@ -678,7 +680,6 @@ jobs:
               sample_xs = list(range(x_left, x_right, max(4, (x_right - x_left) // 90)))
               px = gray_img.load()
 
-              # اگر در صفحه کادر «خلاصه» یا خلاصه خبر در بخش اول وجود دارد، مطمئن شو برش بعد از کل آن انجام می‌شود
               protected_spans = [
                   (int(sp[0]), int(sp[1]))
                   for sp in (dom_info.get("protected_spans") or [])
@@ -690,18 +691,15 @@ jobs:
                       ideal_y = max(ideal_y, summary_bottom + 24)
                       ideal_y = min(ideal_y, win_end)
 
-              # شناسایی سطرهای کاملاً یکدست (فاصله سفید/طوسی بین کارت‌ها)
               clean_rows = []
               for r in range(win_start, win_end + 1, 2):
                   vals = [px[x, r] for x in sample_xs]
                   mn = min(vals)
                   mx = max(vals)
                   avg = sum(vals) / len(vals)
-                  # سطر سفید یا پس‌زمینه بسیار یکدست (نه داخل متن یا عکس)
                   if (mx - mn) <= 10 and avg >= 225:
                       clean_rows.append((r, avg))
 
-              # گروه‌بندی سطرهای یکدست به باندهای فاصله
               bands = []
               if clean_rows:
                   b_start, prev_r = clean_rows[0][0], clean_rows[0][0]
@@ -723,7 +721,6 @@ jobs:
 
               def inside_protected(y_val: int) -> bool:
                   for sp_top, sp_bot in protected_spans:
-                      # فقط اگر کادر از رنج ما کوچکتر باشد از قطع کردن وسطش جلوگیری کن
                       if (sp_bot - sp_top) <= 1800 and (sp_top + 25) < y_val < (sp_bot - 25):
                           return True
                   return False
@@ -736,11 +733,10 @@ jobs:
                   mid = (b_start + b_end) // 2
                   score = min(thickness, 80) * 3.0
                   if b_avg >= 246:
-                      score += 45.0  # برتری باند کاملاً سفید بین کارت‌ها
+                      score += 45.0
                   score -= abs(mid - ideal_y) * 0.12
                   if inside_protected(mid):
                       score -= 600.0
-                  # پاداش اگر نزدیک مرز کارت در DOM باشد
                   if any(abs(dc - mid) <= 35 for dc in dom_cuts):
                       score += 90.0
                   if is_first_slice and summary_bottom > 0 and mid < summary_bottom + 12:
@@ -752,7 +748,6 @@ jobs:
               if best_y is not None and best_score > -300:
                   return best_y
 
-              # جایگزین دوم: نزدیک‌ترین مرز کارت در DOM
               safe_dom = [dc for dc in dom_cuts if not inside_protected(dc) and not (is_first_slice and summary_bottom > 0 and dc < summary_bottom + 12)]
               if safe_dom:
                   return min(safe_dom, key=lambda dc: abs(dc - ideal_y))
@@ -763,31 +758,44 @@ jobs:
               img = Image.open(BytesIO(png_bytes)).convert("RGB")
               width, height = img.size
 
-              # اگر صفحه liveblog است و حداکثر ارتفاع ۲۰ ردیف مشخص شده، همان‌جا تصویر را تمیز قطع کن
+              # صفحات رادار کلودفلر و صفحات بازار/مالی (compact): همیشه یک اسکرین‌شات کوتاه/کامل یکپارچه
+              if page_kind == "radar":
+                  single_jpg = encode_jpeg_within_limit(img, preferred_q=92)
+                  if len(single_jpg) <= MAX_RUBIKA_IMAGE_BYTES or height <= 8000:
+                      return [single_jpg]
+                  # در حالت بسیار نادر که حجم فایل حتی با فشرده‌سازی از سقف رد شود
+                  mid_cut = height // 2
+                  return [
+                      encode_jpeg_within_limit(img.crop((0, 0, width, mid_cut)), preferred_q=90),
+                      encode_jpeg_within_limit(img.crop((0, mid_cut, width, height)), preferred_q=90),
+                  ]
+
+              if page_kind == "compact":
+                  # بخش بازار/دلار و صدر صفحه: حداکثر تا حدود ۶۸۰۰ پیکسل در ۱ تصویر کامل
+                  if height > 6800:
+                      gray_tmp = img.convert("L")
+                      cut_end = find_best_smart_cut_y(gray_tmp, 0, 5600, 4400, 6700, dom_info, height, True)
+                      img = img.crop((0, 0, width, cut_end))
+                  return [encode_jpeg_within_limit(img, preferred_q=93)]
+
+              # صفحات خبر لحظه‌ای / خبری: حداکثر ۵ اسکرین‌شات با برش هوشمند روی مرز کارت‌ها و حفظ کامل «خلاصه» در عکس اول
               clip_max_y = int(dom_info.get("clip_max_y") or 0)
-              if page_kind == "liveblog" and clip_max_y > 1200 and clip_max_y < height:
+              if clip_max_y > 1600 and clip_max_y < height:
                   img = img.crop((0, 0, width, clip_max_y))
                   width, height = img.size
 
-              # سنجش طول صفحه: صفحات رادار کلودفلر یا صفحات با طول متعارف => ۱ تصویر کامل و بدون برش!
-              if page_kind == "radar" or height <= 5200:
-                  single_jpg = encode_jpeg_within_limit(img, preferred_q=93)
-                  if len(single_jpg) <= MAX_RUBIKA_IMAGE_BYTES or height <= 5600:
-                      return [single_jpg]
-                  # اگر صفحه رادار فوق‌العاده حجیم بود (بیش از ۸.۶ مگابایت)، به کمترین تکه ممکن تقسیم کن
-                  slice_target = max(5500, height // 2)
-                  min_h, max_h = 4000, max(6500, slice_target + 1200)
-              else:
-                  # صفحات بلند خبری/لاو‌بلاگ: برش هوشمند روی فاصله کارت‌ها و حفظ کامل باکس خلاصه در عکس اول
-                  slice_target = 3100
-                  min_h = 1900
-                  max_h = 4400
+              if height <= 4600:
+                  return [encode_jpeg_within_limit(img, preferred_q=94)]
 
               gray = img.convert("L")
+              slice_target = 3100
+              min_h = 1950
+              max_h = 4300
               ranges = []
               y = 0
               slice_idx = 0
-              while y < height:
+              while y < height and len(ranges) < MAX_NEWS_SLICES:
+                  is_last_allowed = (len(ranges) == MAX_NEWS_SLICES - 1)
                   if (height - y) <= max_h:
                       ranges.append((y, height))
                       break
@@ -803,9 +811,9 @@ jobs:
                   )
                   cut_y = max(y + 900, min(cut_y, height))
                   ranges.append((y, cut_y))
-                  if cut_y >= height:
+                  if cut_y >= height or is_last_allowed:
                       break
-                  y = cut_y  # صفر همپوشانی تا هیچ خط متنی تکراری در عکس بعدی نیفتد
+                  y = cut_y
                   slice_idx += 1
 
               results = []
@@ -819,7 +827,7 @@ jobs:
 
               return results
 
-          # --- الگوریتم عبور از کلودفلر و بررسی کامل لود شدن صفحه ---
+          # --- عبور از کلودفلر، چک واقعی CSS و صبر ۱۰ ثانیه‌ای ---
           async def is_cloudflare_challenge(page) -> bool:
               try:
                   return await page.evaluate("""
@@ -892,98 +900,105 @@ jobs:
                   except Exception:
                       pass
 
-          async def wait_for_full_page_ready(page, url: str, page_kind: str) -> None:
-              """الگوریتم اطمینان از لود کامل متن، کارت‌ها، باکس‌های رادار و مکث ۱۰ ثانیه‌ای"""
+          async def check_css_and_content_health(page, page_kind: str) -> dict:
+              try:
+                  return await page.evaluate("""
+                      () => {
+                          const body = document.body;
+                          const text = body ? (body.innerText || '').trim() : '';
+                          const readyState = document.readyState;
+                          const scrollH = Math.max(
+                              body ? body.scrollHeight : 0,
+                              document.documentElement ? document.documentElement.scrollHeight : 0
+                          );
+                          const cssLinks = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
+                          const unloadedCss = cssLinks.filter(l => !l.sheet).length;
+                          const sheetCount = document.styleSheets ? document.styleSheets.length : 0;
+
+                          const charts = Array.from(document.querySelectorAll('svg, canvas')).filter(el => {
+                              const r = el.getBoundingClientRect();
+                              if (r.width < 50 || r.height < 28) return false;
+                              if (el.tagName.toLowerCase() === 'svg') {
+                                  return el.querySelectorAll('path, rect, circle, line, polyline, polygon, text').length >= 2;
+                              }
+                              return true;
+                          }).length;
+
+                          const imgs = Array.from(document.querySelectorAll('img')).filter(im => {
+                              const r = im.getBoundingClientRect();
+                              return r.width > 12 && r.height > 12;
+                          });
+                          const unloadedImgs = imgs.filter(im => !im.complete).length;
+
+                          let grayPlaceholders = 0;
+                          const mainRoot = document.querySelector('main') || body;
+                          if (mainRoot) {
+                              mainRoot.querySelectorAll('div, span').forEach(el => {
+                                  const st = window.getComputedStyle(el);
+                                  if (st.display === 'none' || st.visibility === 'hidden') return;
+                                  const r = el.getBoundingClientRect();
+                                  if (r.width < 60 || r.height < 18) return;
+                                  const cls = (el.className || '').toString().toLowerCase();
+                                  const anim = (st.animationName || '').toLowerCase();
+                                  const hasSkeletonSignal = (
+                                      el.getAttribute('aria-busy') === 'true' ||
+                                      el.getAttribute('role') === 'progressbar' ||
+                                      cls.includes('skeleton') || cls.includes('spinner') ||
+                                      cls.includes('loading') || cls.includes('shimmer') ||
+                                      cls.includes('pulse') || anim.includes('pulse') || anim.includes('shimmer')
+                                  );
+                                  if (hasSkeletonSignal) {
+                                      grayPlaceholders++;
+                                      return;
+                                  }
+                                  if (r.width >= 90 && r.height >= 45 && el.children.length === 0 && !(el.innerText || '').trim()) {
+                                      const m = (st.backgroundColor || '').match(/\\d+(\\.\\d+)?/g);
+                                      if (m && m.length >= 3) {
+                                          const cr = Number(m[0]), cg = Number(m[1]), cb = Number(m[2]);
+                                          const ca = m.length >= 4 ? Number(m[3]) : 1;
+                                          if (ca > 0.5 && Math.abs(cr - cg) < 12 && Math.abs(cg - cb) < 12 && cr >= 210 && cr <= 246) {
+                                              grayPlaceholders++;
+                                          }
+                                      }
+                                  }
+                              });
+                          }
+
+                          return {
+                              readyState,
+                              textLen: text.length,
+                              scrollH,
+                              unloadedCss,
+                              sheetCount,
+                              charts,
+                              unloadedImgs,
+                              spinners: grayPlaceholders,
+                          };
+                      }
+                  """)
+              except Exception:
+                  return {"readyState": "loading", "textLen": 0, "scrollH": 0, "unloadedCss": 1, "sheetCount": 0, "charts": 0, "unloadedImgs": 1, "spinners": 1}
+
+          async def wait_for_full_page_ready(page, url: str, page_kind: str) -> dict:
               is_radar = (page_kind == "radar")
               prev_sig = None
               stable_hits = 0
+              metrics = {}
 
-              max_checks = 28 if is_radar else 18
+              max_checks = 28 if is_radar else 16
               for _ in range(max_checks):
-                  try:
-                      metrics = await page.evaluate("""
-                          () => {
-                              const body = document.body;
-                              const text = body ? (body.innerText || '').trim() : '';
-                              const readyState = document.readyState;
-                              const scrollH = Math.max(
-                                  body ? body.scrollHeight : 0,
-                                  document.documentElement ? document.documentElement.scrollHeight : 0
-                              );
-                              const charts = Array.from(document.querySelectorAll('svg, canvas')).filter(el => {
-                                  const r = el.getBoundingClientRect();
-                                  if (r.width < 50 || r.height < 28) return false;
-                                  if (el.tagName.toLowerCase() === 'svg') {
-                                      return el.querySelectorAll('path, rect, circle, line, polyline, polygon, text').length >= 2;
-                                  }
-                                  return true;
-                              }).length;
-
-                              const imgs = Array.from(document.querySelectorAll('img')).filter(im => {
-                                  const r = im.getBoundingClientRect();
-                                  return r.width > 12 && r.height > 12;
-                              });
-                              const unloadedImgs = imgs.filter(im => !im.complete).length;
-
-                              // تشخیص دقیق اسکلتون‌ها و باکس‌های خاکستری لودینگ (از جمله در رادار کلودفلر)
-                              let grayPlaceholders = 0;
-                              const mainRoot = document.querySelector('main') || body;
-                              if (mainRoot) {
-                                  mainRoot.querySelectorAll('div, span').forEach(el => {
-                                      const st = window.getComputedStyle(el);
-                                      if (st.display === 'none' || st.visibility === 'hidden') return;
-                                      const r = el.getBoundingClientRect();
-                                      if (r.width < 60 || r.height < 18) return;
-                                      const cls = (el.className || '').toString().toLowerCase();
-                                      const anim = (st.animationName || '').toLowerCase();
-                                      const hasSkeletonSignal = (
-                                          el.getAttribute('aria-busy') === 'true' ||
-                                          el.getAttribute('role') === 'progressbar' ||
-                                          cls.includes('skeleton') || cls.includes('spinner') ||
-                                          cls.includes('loading') || cls.includes('shimmer') ||
-                                          cls.includes('pulse') || anim.includes('pulse') || anim.includes('shimmer')
-                                      );
-                                      if (hasSkeletonSignal) {
-                                          grayPlaceholders++;
-                                          return;
-                                      }
-                                      // مستطیل خاکستری خالی بدون متن و بدون نمودار/تصویر داخلی (الگوی اسکلتون رادار)
-                                      if (r.width >= 90 && r.height >= 45 && el.children.length === 0 && !(el.innerText || '').trim()) {
-                                          const m = (st.backgroundColor || '').match(/\\d+(\\.\\d+)?/g);
-                                          if (m && m.length >= 3) {
-                                              const cr = Number(m[0]), cg = Number(m[1]), cb = Number(m[2]);
-                                              const ca = m.length >= 4 ? Number(m[3]) : 1;
-                                              if (ca > 0.5 && Math.abs(cr - cg) < 12 && Math.abs(cg - cb) < 12 && cr >= 210 && cr <= 246) {
-                                                  grayPlaceholders++;
-                                              }
-                                          }
-                                      }
-                                  });
-                              }
-
-                              return {
-                                  readyState,
-                                  textLen: text.length,
-                                  scrollH,
-                                  charts,
-                                  unloadedImgs,
-                                  spinners: grayPlaceholders,
-                              };
-                          }
-                      """)
-                  except Exception:
-                      metrics = {"readyState": "loading", "textLen": 0, "scrollH": 0, "charts": 0, "unloadedImgs": 1, "spinners": 1}
-
+                  metrics = await check_css_and_content_health(page, page_kind)
+                  css_ok = (metrics["sheetCount"] > 0 and metrics["unloadedCss"] == 0)
                   has_content = (
                       metrics["readyState"] == "complete"
+                      and css_ok
                       and metrics["scrollH"] > 200
                       and (metrics["textLen"] >= 120 or metrics["charts"] >= 2)
                       and metrics["unloadedImgs"] == 0
                       and metrics["spinners"] == 0
                       and (not is_radar or metrics["charts"] >= 5)
                   )
-
-                  sig = (metrics["textLen"], metrics["scrollH"], metrics["charts"])
+                  sig = (metrics["textLen"], metrics["scrollH"], metrics["charts"], metrics["sheetCount"])
                   if has_content and sig == prev_sig:
                       stable_hits += 1
                       if stable_hits >= 2:
@@ -1005,9 +1020,9 @@ jobs:
               except Exception:
                   pass
 
-              # صبر اجباری ۱۰ ثانیه‌ای پیش از اسکرین‌شات تا تمام تصاویر و نمودارهای پس‌زمینه کاملاً بنشینند
-              print(f"   ⏳ صبر {PAGE_SETTLE_WAIT_SEC} ثانیه‌ای جهت لود قطعی تمام تصاویر و نمودارها: {url}")
+              print(f"   ⏳ صبر {PAGE_SETTLE_WAIT_SEC} ثانیه‌ای جهت لود کامل صفحه قبل از اسکرین‌شات: {url}")
               await page.wait_for_timeout(PAGE_SETTLE_WAIT_SEC * 1000)
+              return await check_css_and_content_health(page, page_kind)
 
           async def dismiss_popups_and_clean_overlays(page) -> None:
               selectors = [
@@ -1070,7 +1085,6 @@ jobs:
                                   return;
                               }
 
-                              // مخفی‌سازی دکمه‌های شناور مزاحم روی خبرها (مثل قرص آبی «آخرین خبرها >») بدون دست زدن به هدر اصلی بالای صفحه
                               if (style.position === 'fixed' && r.top > vh * 0.25 && r.height < 140 && r.width < 340) {
                                   if (floatingNoisePhrases.some(p => txt.includes(p)) || el.tagName === 'BUTTON' || el.tagName === 'A') {
                                       el.style.setProperty('display', 'none', 'important');
@@ -1173,7 +1187,6 @@ jobs:
                   pass
 
           async def scroll_and_prepare_content(page, page_kind: str, max_clicks: int) -> int:
-              """اسکرول مرحله‌ای آرام برای لود نمودارها (رادار) یا محدودسازی به ۲۰ ردیف در خبر فوری"""
               clicks_done = 0
               more_selectors = [
                   "button:has-text('نمایش موارد بیشتر')",
@@ -1186,17 +1199,28 @@ jobs:
               ]
 
               if page_kind == "radar":
-                  # اسکرول آرام مرحله‌ای در کل صفحه رادار تا تک‌تک کارت‌ها و نمودارها از lazy-load دربیایند
                   await page.evaluate("""
                       async () => {
                           let y = 0;
                           while (y < (document.body ? document.body.scrollHeight : 0)) {
                               window.scrollTo(0, y);
-                              await new Promise(r => setTimeout(r, 480));
+                              await new Promise(r => setTimeout(r, 450));
                               y += 450;
                           }
                           window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
                           await new Promise(r => setTimeout(r, 1200));
+                      }
+                  """)
+              elif page_kind == "compact":
+                  await page.evaluate("""
+                      async () => {
+                          let y = 0;
+                          const maxH = Math.min(document.body ? document.body.scrollHeight : 2500, 3400);
+                          while (y < maxH) {
+                              window.scrollTo(0, y);
+                              await new Promise(r => setTimeout(r, 200));
+                              y += 500;
+                          }
                       }
                   """)
               else:
@@ -1204,28 +1228,15 @@ jobs:
                       await page.evaluate("""
                           async () => {
                               let y = 0;
-                              const h = document.body ? document.body.scrollHeight : 0;
+                              const h = Math.min(document.body ? document.body.scrollHeight : 0, 9500);
                               while (y < h) {
                                   y += 550;
                                   window.scrollTo(0, y);
-                                  await new Promise(r => setTimeout(r, 140));
+                                  await new Promise(r => setTimeout(r, 150));
                               }
                           }
                       """)
-                      await page.wait_for_timeout(550)
-
-                      if page_kind == "liveblog":
-                          post_count = await page.evaluate("""
-                              () => {
-                                  const main = document.querySelector('main') || document.body;
-                                  const arts = main.querySelectorAll('article');
-                                  if (arts.length > 0) return arts.length;
-                                  return main.querySelectorAll('[id*="post" i], [data-testid*="post" i], section > div > div').length;
-                              }
-                          """)
-                          if post_count >= LIVEBLOG_MAX_POSTS:
-                              break
-
+                      await page.wait_for_timeout(500)
                       clicked = False
                       for sel in more_selectors:
                           try:
@@ -1236,7 +1247,7 @@ jobs:
                                   await btn.click(timeout=1500)
                                   clicks_done += 1
                                   clicked = True
-                                  await page.wait_for_timeout(1300)
+                                  await page.wait_for_timeout(1200)
                                   new_h = await page.evaluate("document.body ? document.body.scrollHeight : 0")
                                   if new_h <= prev_h:
                                       clicked = False
@@ -1246,12 +1257,11 @@ jobs:
                       if not clicked:
                           break
 
-              # اطمینان از لود شدن کامل تمام تصاویر تا قبل از اسکرین‌شات
               await page.evaluate("""
                   async () => {
                       window.scrollTo(0, 0);
                       const imgs = Array.from(document.querySelectorAll('img'));
-                      await Promise.all(imgs.slice(0, 160).map(img => {
+                      await Promise.all(imgs.slice(0, 140).map(img => {
                           if (img.complete) return Promise.resolve();
                           return new Promise(res => {
                               img.addEventListener('load', res, { once: true });
@@ -1264,12 +1274,10 @@ jobs:
               return clicks_done
 
           async def collect_dom_layout_info(page, page_kind: str) -> dict:
-              """استخراج مختصات کارت‌ها، باکس «خلاصه» و نقطه انتهایی ۲۰ ردیف اول خبر"""
               try:
                   raw = await page.evaluate("""
                       (args) => {
                           const scale = args.scale;
-                          const maxPosts = args.maxPosts;
                           const isLive = args.isLive;
                           const scrollY = window.scrollY || 0;
                           const main = document.querySelector('main') || document.body;
@@ -1291,7 +1299,6 @@ jobs:
                                   cutSet.add(botPx);
                               }
 
-                              // شناسایی باکس «خلاصه» یا کارت‌های متنی کوتاه که نباید وسطشان بریده شود
                               const txt = (el.innerText || '').trim();
                               if (
                                   r.top + scrollY < 2600 &&
@@ -1311,19 +1318,8 @@ jobs:
                           let clipMaxY = 0;
                           if (isLive) {
                               let items = Array.from(main.querySelectorAll('article')).filter(el => el.getBoundingClientRect().height >= 70);
-                              if (items.length < 5) {
-                                  // پشتیبان برای ساختارهایی که به‌جای article از div با برچسب زمان یا تیتر استفاده می‌کنند
-                                  const candidates = Array.from(main.querySelectorAll('div')).filter(el => {
-                                      const r = el.getBoundingClientRect();
-                                      if (r.width < 320 || r.height < 90 || r.height > 1200) return false;
-                                      return Boolean(el.querySelector('time, h2, h3, [datetime]')) && !el.querySelector('article');
-                                  });
-                                  if (candidates.length > items.length) {
-                                      items = candidates;
-                                  }
-                              }
-                              if (items.length >= maxPosts) {
-                                  const targetEl = items[maxPosts - 1];
+                              if (items.length >= 12) {
+                                  const targetEl = items[11];
                                   const tr = targetEl.getBoundingClientRect();
                                   clipMaxY = Math.round((tr.bottom + scrollY + 45) * scale);
                               }
@@ -1336,15 +1332,17 @@ jobs:
                               clip_max_y: clipMaxY,
                           };
                       }
-                  """, {"scale": DEVICE_SCALE, "maxPosts": LIVEBLOG_MAX_POSTS, "isLive": (page_kind == "liveblog")})
+                  """, {"scale": DEVICE_SCALE, "isLive": (page_kind == "liveblog")})
                   return raw or {}
               except Exception:
                   return {}
 
           async def stitched_scroll_screenshot(page) -> bytes:
+              vp = page.viewport_size or {"width": NEWS_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT}
+              vp_w = vp["width"]
+              vp_h = vp["height"]
               total_h = await page.evaluate("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, 900)")
-              vp_h = VIEWPORT_HEIGHT
-              stitched = Image.new("RGB", (VIEWPORT_WIDTH * DEVICE_SCALE, total_h * DEVICE_SCALE), (255, 255, 255))
+              stitched = Image.new("RGB", (vp_w * DEVICE_SCALE, total_h * DEVICE_SCALE), (255, 255, 255))
               y = 0
               last_actual_y = -1
               while y < total_h:
@@ -1385,71 +1383,83 @@ jobs:
               stitched.save(out, format="PNG")
               return out.getvalue()
 
-          async def capture_clean_page(context, url: str, paint_lock: asyncio.Lock, page_kind: str, expand_clicks: int):
-              for attempt in range(1, 4):
-                  page = await context.new_page()
-
-                  async def route_handler(route):
-                      req = route.request
-                      u = req.url.lower()
-                      if req.resource_type == "media" or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm")):
-                          await route.abort()
-                      else:
-                          await route.continue_()
-
-                  try:
-                      await page.route("**/*", route_handler)
-                      try:
-                          await page.goto(url, wait_until="domcontentloaded", timeout=50000)
-                      except Exception:
-                          pass
-
-                      await handle_cloudflare_and_antibot(page, url)
+          async def capture_clean_page(context, url: str, paint_lock: asyncio.Lock, domain_lock: asyncio.Lock, page_kind: str, expand_clicks: int):
+              async with domain_lock:
+                  for attempt in range(1, 4):
+                      page = await context.new_page()
+                      vp_w = RADAR_VIEWPORT_WIDTH if page_kind == "radar" else NEWS_VIEWPORT_WIDTH
+                      await page.set_viewport_size({"width": vp_w, "height": VIEWPORT_HEIGHT})
 
                       try:
-                          await page.wait_for_load_state("networkidle", timeout=15000)
-                      except PlaywrightTimeoutError:
-                          pass
+                          # مسدودسازی سبک فقط برای ویدئو و صوت (بدون اختلال در CSS/JS/API)
+                          await page.route(
+                              re.compile(r"\.(m3u8|mp4|ts|mp3|webm|avi|mov)(\?|$)", re.I),
+                              lambda route: route.abort(),
+                          )
 
-                      await recover_if_client_error(page)
-                      await dismiss_popups_and_clean_overlays(page)
-                      await activate_light_mode(page)
-                      await recover_if_client_error(page)
-
-                      clicks = await scroll_and_prepare_content(page, page_kind, max_clicks=expand_clicks)
-                      await dismiss_popups_and_clean_overlays(page)
-                      await activate_light_mode(page)
-                      await recover_if_client_error(page)
-
-                      async with paint_lock:
                           try:
-                              await page.bring_to_front()
+                              await page.goto(url, wait_until="load", timeout=55000)
                           except Exception:
+                              try:
+                                  await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                              except Exception:
+                                  pass
+
+                          await handle_cloudflare_and_antibot(page, url)
+
+                          try:
+                              await page.wait_for_load_state("networkidle", timeout=15000)
+                          except PlaywrightTimeoutError:
                               pass
-                          await page.evaluate("window.scrollTo(0, 0)")
-                          await wait_for_full_page_ready(page, url, page_kind)
+
+                          await recover_if_client_error(page)
                           await dismiss_popups_and_clean_overlays(page)
+                          await activate_light_mode(page)
+                          await recover_if_client_error(page)
 
-                          title = (await page.title() or "").strip()
-                          html_src = await page.content()
-                          dom_info = await collect_dom_layout_info(page, page_kind)
+                          clicks = await scroll_and_prepare_content(page, page_kind, max_clicks=expand_clicks)
+                          await dismiss_popups_and_clean_overlays(page)
+                          await activate_light_mode(page)
+                          await recover_if_client_error(page)
 
-                          try:
-                              png_bytes = await page.screenshot(full_page=True, type="png")
-                          except Exception:
-                              png_bytes = await stitched_scroll_screenshot(page)
+                          async with paint_lock:
+                              try:
+                                  await page.bring_to_front()
+                              except Exception:
+                                  pass
+                              await page.evaluate("window.scrollTo(0, 0)")
+                              health = await wait_for_full_page_ready(page, url, page_kind)
+                              await dismiss_popups_and_clean_overlays(page)
 
-                      blank, nw_ratio, sd = is_png_blank(png_bytes)
-                      if blank and attempt < 3:
-                          print(f"   ⚠️ اسکرین‌شات سفید/ناقص تشخیص داده شد (سفیدی: {nw_ratio:.1%} | انحراف: {sd:.1f}) -> تلاش مجدد ({attempt + 1}/3): {url}")
-                          await asyncio.sleep(2.5)
-                          continue
+                              # اگر CSS لود نشده یا نمودارهای رادار صفر است، حتماً تلاش مجدد کن
+                              if health.get("sheetCount", 0) == 0 or (page_kind == "radar" and health.get("charts", 0) < 3):
+                                  if attempt < 3:
+                                      print(f"   ⚠️ استایل CSS یا نمودارها کامل لود نشد (sheets={health.get('sheetCount')}, charts={health.get('charts')}) -> تلاش مجدد ({attempt + 1}/3): {url}")
+                                      await asyncio.sleep(3.5)
+                                      continue
 
-                      return title, html_src, png_bytes, clicks, dom_info
-                  finally:
-                      await page.close()
+                              title = (await page.title() or "").strip()
+                              html_src = await page.content()
+                              dom_info = await collect_dom_layout_info(page, page_kind)
 
-              raise RuntimeError(f"دریافت صفحه پس از ۳ تلاش ناموفق بود یا صفحه سفید ماند: {url}")
+                              try:
+                                  png_bytes = await page.screenshot(full_page=True, type="png")
+                              except Exception:
+                                  png_bytes = await stitched_scroll_screenshot(page)
+
+                          blank, nw_ratio, sd = is_png_blank(png_bytes)
+                          if blank and attempt < 3:
+                              print(f"   ⚠️ اسکرین‌شات سفید/ناقص تشخیص داده شد (سفیدی: {nw_ratio:.1%} | انحراف: {sd:.1f}) -> تلاش مجدد ({attempt + 1}/3): {url}")
+                              await asyncio.sleep(3.0)
+                              continue
+
+                          # مکث کوتاه قبل از آزادسازی قفل دامنه تا درخواست بعدی همان سایت محدود نشود
+                          await asyncio.sleep(2.0)
+                          return title, html_src, png_bytes, clicks, dom_info
+                      finally:
+                          await page.close()
+
+                  raise RuntimeError(f"دریافت صفحه پس از ۳ تلاش ناموفق بود یا استایل/محتوای صفحه لود نشد: {url}")
 
           def extract_homepage_articles(homepage_html: str, base_url: str):
               soup = BeautifulSoup(homepage_html, "html.parser")
@@ -1512,7 +1522,7 @@ jobs:
               engine_name = "Google Chrome"
 
               print("============================================================")
-              print(f"⚡ فاز ۱ از ۲ (نسخه {VERSION}): جمع‌آوری کامل اسکرین‌شات‌های {len(RUN_TASKS)} موتور فعال")
+              print(f"⚡ فاز ۱ از ۲ (نسخه {VERSION}): جمع‌آوری کامل و بدون عجله اسکرین‌شات‌ها")
               print("============================================================")
 
               async with async_playwright() as p:
@@ -1522,7 +1532,7 @@ jobs:
                       "--no-sandbox",
                       "--disable-dev-shm-usage",
                       "--disable-infobars",
-                      "--window-size=1280,1024",
+                      "--window-size=1366,1024",
                       "--disable-backgrounding-occluded-windows",
                       "--disable-renderer-backgrounding",
                       "--disable-background-timer-throttling",
@@ -1548,14 +1558,14 @@ jobs:
                           f"🟢 **اکشنز فعال شد و در حال کار است (نسخه {VERSION})**\n"
                           f"🖥️ **موتور مرورگر:** `{engine_name}`\n"
                           + "\n".join(summary_lines)
-                          + "\n⏳ در حال دریافت کامل اسکرین‌شات‌ها (با مکث ۱۰ ثانیه‌ای لود صفحات) و سپس ارسال آلبومی ۲۰تایی به روبیکا..."
+                          + "\n⏳ ابتدا تمام صفحات با صبر ۱۰ ثانیه‌ای به‌طور کامل لود و اسکرین‌شات گرفته می‌شوند، سپس همه یکجا ارسال می‌گردند."
                       )
 
                   context = await browser.new_context(
                       color_scheme="light",
                       locale="fa-IR",
                       timezone_id="Asia/Tehran",
-                      viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+                      viewport={"width": NEWS_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
                       device_scale_factor=DEVICE_SCALE,
                       extra_http_headers={"Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7"},
                   )
@@ -1567,6 +1577,7 @@ jobs:
 
                   sem = asyncio.Semaphore(MAX_CONCURRENT_CAPTURE)
                   paint_lock = asyncio.Lock()
+                  domain_locks = defaultdict(asyncio.Lock)
 
                   async def run_engine_task(task: dict):
                       eid = task["engine_id"]
@@ -1588,22 +1599,28 @@ jobs:
                           record_sent: bool = True,
                       ):
                           nonlocal total_bytes
+                          host_key = normalize_netloc(urlparse(url).netloc)
                           async with sem:
                               title, html_src, png_bytes, clicks, dom_info = await capture_clean_page(
-                                  context, url, paint_lock, page_kind=page_kind, expand_clicks=expand_clicks
+                                  context,
+                                  url,
+                                  paint_lock,
+                                  domain_locks[host_key],
+                                  page_kind=page_kind,
+                                  expand_clicks=expand_clicks,
                               )
                               slices = slice_screenshot_smart(png_bytes, page_kind, dom_info)
                               _, s_now = now_shamsi()
                               stamp = s_now.strftime("%Y-%m-%d_%H-%M-%S")
                               date_text = s_now.strftime("%Y/%m/%d - %H:%M")
-                              host = urlparse(url).netloc.replace("www.", "")
+                              host = host_key
                               final_title = title or label_title or host
 
                               saved_files = []
                               for idx_p, jpg_data in enumerate(slices, 1):
                                   img_hash = hashlib.sha256(jpg_data).hexdigest()
                                   if img_hash in seen_image_hashes:
-                                      print(f"   ♻️ [موتور {eid} | لینک {url_order}] تصویر تکراری تشخیص داده و حذف شد.")
+                                      print(f"   ♻️ [موتور {eid} | لینک {url_order}] تصویر تکراری حذف شد.")
                                       continue
                                   seen_image_hashes.add(img_hash)
 
@@ -1645,10 +1662,10 @@ jobs:
                           p_kind = classify_page_kind(target)
                           local_items = []
                           if p_kind == "homepage":
-                              print(f"🌐 [موتور {eid} | آلبوم {u_idx}/{len(urls)}] صفحه اصلی شناسایی شد: {target}")
+                              print(f"🌐 [موتور {eid} | بخش {u_idx}/{len(urls)}] صفحه اصلی شناسایی شد: {target}")
                               try:
                                   home_res = await save_page_shots(
-                                      target, "صفحه اصلی", page_kind="homepage", expand_clicks=2, url_order=u_idx, sub_order=0, record_sent=False
+                                      target, "صفحه اصلی", page_kind="compact", expand_clicks=0, url_order=u_idx, sub_order=0, record_sent=False
                                   )
                                   links = extract_homepage_articles(home_res["html"], target)
                                   home_res["html"] = ""
@@ -1661,14 +1678,14 @@ jobs:
                                           continue
                                       filtered.append(it)
 
-                                  print(f"   🔍 [موتور {eid} | آلبوم {u_idx}] {len(filtered)} مسیر داخلی انتخاب شد؛ دریافت با حفظ ترتیب...")
+                                  print(f"   🔍 [موتور {eid} | بخش {u_idx}] {len(filtered)} مسیر داخلی انتخاب شد...")
                                   sub_results = await asyncio.gather(
                                       *(
                                           save_page_shots(
                                               it["url"],
                                               it["title"],
                                               page_kind=classify_page_kind(it["url"]),
-                                              expand_clicks=2,
+                                              expand_clicks=1,
                                               url_order=u_idx,
                                               sub_order=sub_idx,
                                               record_sent=True,
@@ -1685,8 +1702,8 @@ jobs:
                               except Exception as e:
                                   print(f"   ❌ [موتور {eid}] خطا در مسیر اصلی {target}: {e}")
                           else:
-                              clicks_limit = 0 if p_kind == "radar" else (2 if p_kind == "liveblog" else 3)
-                              print(f"🎯 [موتور {eid} | آلبوم {u_idx}/{len(urls)}] نوع ({p_kind}) شناسایی شد: {target}")
+                              clicks_limit = 0 if p_kind in ("radar", "compact") else 1
+                              print(f"🎯 [موتور {eid} | بخش {u_idx}/{len(urls)}] نوع ({p_kind}) شناسایی شد: {target}")
                               try:
                                   res = await save_page_shots(
                                       target, "گزارش", page_kind=p_kind, expand_clicks=clicks_limit, url_order=u_idx, sub_order=0, record_sent=False
@@ -1707,7 +1724,7 @@ jobs:
 
                       queue_items.sort(key=lambda x: x["sort_key"])
                       total_imgs = sum(len(it["files"]) for it in queue_items)
-                      print(f"✅ [موتور {eid}] فاز ۱ تکمیل شد: {len(queue_items)} صفحه | {total_imgs} تصویر آماده ارسال | حجم کل: {format_size(total_bytes)}")
+                      print(f"✅ [موتور {eid}] فاز ۱ تکمیل شد: {len(queue_items)} صفحه | {total_imgs} تصویر آماده ارسال یکجا | حجم کل: {format_size(total_bytes)}")
                       results_by_engine[eid] = {
                           "task": task,
                           "items": queue_items,
@@ -1722,7 +1739,7 @@ jobs:
 
               return results_by_engine, state, state_file, engine_name
 
-          def phase2_send_album_batches(results_by_engine, state, state_file, engine_name):
+          def phase2_send_all_at_once(results_by_engine, state, state_file, engine_name):
               grand_pages = 0
               grand_imgs = 0
               grand_bytes = 0
@@ -1743,13 +1760,12 @@ jobs:
                       report_blocks.append(f"⚠️ **موتور {eid}:** تصویری دریافت نشد.")
                       continue
 
-                  # دسته‌بندی آلبومی بر اساس هر لینک ورودی (url_order)
                   albums_by_url = {}
                   for item in queue_items:
                       albums_by_url.setdefault(item["url_order"], []).append(item)
 
                   print("============================================================")
-                  print(f"📤 فاز ۲ از ۲ [موتور {eid}]: شروع ارسال {total_imgs} تصویر در قالب {len(albums_by_url)} آلبوم (بسته‌های {BATCH_SEND_SIZE} تایی)...")
+                  print(f"📤 فاز ۲ از ۲ [موتور {eid}]: ارسال یکجای {total_imgs} تصویر جمع‌آوری‌شده در {len(albums_by_url)} بخش مجزا...")
                   print("============================================================")
 
                   sent_imgs = 0
@@ -1766,17 +1782,16 @@ jobs:
                       album_title = album_items[0]["title"][:110]
                       album_date = album_items[0]["date_text"]
 
-                      # پیام سرآلبوم مجزا تا در چت هر بخش کاملاً جدا و آماده فوروارد باشد
                       album_header = (
-                          f"📁 آلبوم {u_order} از {total_links} | موتور {eid}\n"
-                          f"🏷️ بخش: {album_title}\n"
+                          f"📁 بخش {u_order} از {total_links} | موتور {eid}\n"
+                          f"🏷️ عنوان: {album_title}\n"
                           f"🌐 آدرس دقیق: {root_url}\n"
-                          f"🖼️ تعداد تصاویر این آلبوم: {album_total_imgs}\n"
+                          f"🖼️ تعداد تصاویر: {album_total_imgs}\n"
                           f"📅 {album_date}"
                       )
                       try:
                           rubika_send_message(album_header)
-                          time.sleep(0.9)
+                          time.sleep(0.8)
                       except Exception as e:
                           print(f"   ⚠️ [موتور {eid}] خطا در ارسال سرآلبوم {u_order}: {e}")
 
@@ -1787,8 +1802,8 @@ jobs:
                               jpg_bytes = Path(f["path"]).read_bytes()
                               sz_text = f["size_text"]
                               cap = (
-                                  f"📁 آلبوم {u_order}/{total_links} (موتور {eid}) | 🧩 تصویر {album_img_idx} از {album_total_imgs}\n"
-                                  f"🌐 آدرس بخش: {item['url']}\n"
+                                  f"📁 بخش {u_order}/{total_links} (موتور {eid}) | 🧩 تصویر {album_img_idx} از {album_total_imgs}\n"
+                                  f"🌐 آدرس: {item['url']}\n"
                                   f"📰 {item['title'][:130]}\n"
                                   f"📅 {item['date_text']} | 📦 {sz_text}"
                               )
@@ -1800,7 +1815,6 @@ jobs:
                               except Exception as e:
                                   print(f"   ⚠️ [موتور {eid}] خطا در ارسال {f['neutral_name']}: {e}")
 
-                              # ارسال سریع ۲۰تایی و مکث کوتاه پس از هر بسته ۲۰تایی
                               if sent_imgs > 0 and sent_imgs % BATCH_SEND_SIZE == 0:
                                   print(f"   📦 بسته ۲۰ تایی ({sent_imgs}/{total_imgs}) ارسال شد؛ مکث کوتاه ۳.۵ ثانیه‌ای...")
                                   time.sleep(3.5)
@@ -1838,7 +1852,7 @@ jobs:
                   block = (
                       f"⚙️ **موتور {eid}**\n"
                       f"📅 زمان دقیق اتمام: {end_readable}\n"
-                      f"📁 آلبوم‌های ارسالی: {len(albums_by_url)} | 📄 صفحات: {sent_pages}\n"
+                      f"📁 بخش‌های ارسالی: {len(albums_by_url)} | 📄 صفحات: {sent_pages}\n"
                       f"🖼️ تصاویر ارسالی: {sent_imgs}\n"
                       f"💾 حجم کل فایل‌های ارسال‌شده: {format_size(sent_bytes)}"
                       f"{next_run_line}"
@@ -1848,7 +1862,6 @@ jobs:
                   grand_imgs += sent_imgs
                   grand_bytes += sent_bytes
 
-              # ذخیره قطعی وضعیت قبل از ارسال گزارش پایانی (تا خطای شبکه مانع ذخیره تایمر نشود)
               if state_dirty:
                   state_file.parent.mkdir(parents=True, exist_ok=True)
                   state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1866,7 +1879,7 @@ jobs:
 
               final_report = (
                   f"✅ گزارش پایان ارسال بک‌آپ (نسخه {VERSION})\n"
-                  f"📤 وضعیت: آلبوم‌ها با موفقیت به چت بات روبیکا ارسال شدند.\n"
+                  f"📤 وضعیت: کل اسکرین‌شات‌ها با موفقیت به روبیکا ارسال شدند.\n"
                   f"🖥️ موتور مرورگر: {engine_name}\n"
                   + "\n\n".join(report_blocks)
                   + (f"\n\n📊 جمع کل: {grand_pages} صفحه | {grand_imgs} تصویر | حجم کل: {format_size(grand_bytes)}" if len(report_blocks) > 1 else "")
@@ -1881,7 +1894,7 @@ jobs:
                   github_reply_issue(final_report)
 
           res_by_eng, st, st_file, eng_name = asyncio.run(phase1_capture_all())
-          phase2_send_album_batches(res_by_eng, st, st_file, eng_name)
+          phase2_send_all_at_once(res_by_eng, st, st_file, eng_name)
           PYTHON_EOF
 
           if command -v xvfb-run >/dev/null 2>&1 && xvfb-run -a true >/dev/null 2>&1; then
