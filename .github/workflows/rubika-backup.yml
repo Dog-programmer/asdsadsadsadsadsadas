@@ -1,0 +1,1027 @@
+name: "سیستم هوشمند بک‌آپ و ربات روبیکا (نسخه 1.0)"
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created]
+  schedule:
+    # بررسی سبک ساعتی (در صورت نرسیدن زمان، در ۳ ثانیه بدون نصب ابزار بسته می‌شود)
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      manual_command:
+        description: "دستور دستی (مثال: بک-آپ-2(5)-https://www.iranintl.com/ یا بک-آپ-1-https://...)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: rubika-backup-engine-lock
+  cancel-in-progress: false
+
+jobs:
+  smart-backup-router:
+    name: "اجرای موتور هوشمند (نسخه 1.0)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    # قفل امنیتی لایه اول: فقط مالک مخزن می‌تواند با Issue/Comment اجرا را فعال کند
+    if: >
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (
+        (github.event_name == 'issues' || github.event_name == 'issue_comment') &&
+        github.actor == github.repository_owner
+      )
+
+    steps:
+      - name: "📥 مرحله ۱: دریافت کدها و وضعیت مخزن"
+        uses: actions/checkout@v4
+
+      - name: "🐍 مرحله ۲: آماده‌سازی پایتون"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "🔍 مرحله ۳: بررسی دستور، قفل امنیتی و زمان‌بندی (کم‌مصرف)"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR_NAME: ${{ github.actor }}
+          ALLOWED_GITHUB_USER: ${{ secrets.ALLOWED_GITHUB_USER }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          MANUAL_CMD: ${{ github.event.inputs.manual_command }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u - << 'PYTHON_EOF'
+          import os
+          import re
+          import sys
+          import json
+          import time
+          from pathlib import Path
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+          def to_ascii_digits(s: str) -> str:
+              return (s or "").translate(PERSIAN_DIGITS)
+
+          def set_env(key: str, val: str):
+              gh_env = os.environ.get("GITHUB_ENV")
+              if gh_env:
+                  with open(gh_env, "a", encoding="utf-8") as f:
+                      f.write(f"{key}={val}\n")
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          actor = os.environ.get("ACTOR_NAME", "").strip()
+          allowed_user = os.environ.get("ALLOWED_GITHUB_USER", "").strip()
+
+          # قفل امنیتی لایه دوم
+          if event_name in ("issues", "issue_comment", "workflow_dispatch") and allowed_user:
+              if actor.lower() != allowed_user.lower():
+                  print(f"⛔ دسترسی غیرمجاز: کاربر {actor} مجاز به اجرای ربات نیست.")
+                  sys.exit(1)
+
+          state_file = Path(".automation/state.json")
+          state = {}
+          if state_file.exists():
+              try:
+                  state = json.loads(state_file.read_text(encoding="utf-8"))
+              except Exception:
+                  state = {}
+
+          set_env("SHOULD_RUN", "false")
+          set_env("SAVE_STATE", "false")
+
+          # حالت ۱: بررسی زمان‌بندی ساعتی (schedule)
+          if event_name == "schedule":
+              if not state.get("enabled"):
+                  print("⏸️ اتوماسیون غیرفعال است. خروج سریع بدون مصرف منابع.")
+                  sys.exit(0)
+
+              interval_hours = int(state.get("interval_hours", 5))
+              last_finished = float(state.get("last_finished_ts", 0))
+              target_url = state.get("url", "").strip()
+              if not target_url:
+                  print("⚠️ آدرس در حافظه اتوماسیون خالی است. خروج سریع.")
+                  sys.exit(0)
+
+              # الگوریتم ضدتداخل: محاسبه فاصله از زمان «پایان» اجرای قبلی
+              # یک ارفاق ۲۵ دقیقه‌ای برای تلورانس cron در ساعات بزرگتر از ۱ ساعت در نظر گرفته شده
+              tolerance = 600 if interval_hours <= 1 else 1500
+              required_wait = (interval_hours * 3600) - tolerance
+              elapsed = time.time() - last_finished
+
+              if elapsed < required_wait:
+                  remain_sec = int((interval_hours * 3600) - elapsed)
+                  hrs, rem = divmod(max(remain_sec, 0), 3600)
+                  mins = rem // 60
+                  print(f"🕒 هنوز زمان اجرای بعدی نرسیده است (حدود {hrs} ساعت و {mins} دقیقه مانده). خروج سریع!")
+                  sys.exit(0)
+
+              print(f"⏰ زمان اجرای دور جدید ({interval_hours} ساعته) رسید! آماده‌سازی موتور ۲...")
+              set_env("SHOULD_RUN", "true")
+              set_env("RUN_MODE", "2")
+              set_env("TARGET_URL", target_url)
+              set_env("LOOP_HOURS", str(interval_hours))
+              set_env("IS_SCHEDULED_RUN", "true")
+              sys.exit(0)
+
+          # حالت ۲: بررسی دستور از Issue / Comment / اجرای دستی
+          raw_text = ""
+          if event_name == "workflow_dispatch":
+              raw_text = os.environ.get("MANUAL_CMD", "")
+          elif event_name == "issue_comment":
+              raw_text = os.environ.get("COMMENT_BODY", "")
+          elif event_name == "issues":
+              raw_text = f"{os.environ.get('ISSUE_TITLE', '')}\n{os.environ.get('ISSUE_BODY', '')}"
+
+          norm_text = to_ascii_digits(raw_text).strip()
+
+          # بررسی دستور توقف
+          if re.search(r"بک[\s\-_]*آپ[\s\-_]*توقف|^توقف$", norm_text, re.MULTILINE):
+              print("🛑 دستور توقف اتوماسیون دریافت شد.")
+              state["enabled"] = False
+              state["stopped_at"] = datetime.now(ZoneInfo("Asia/Tehran")).isoformat()
+              state_file.parent.mkdir(parents=True, exist_ok=True)
+              state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+              set_env("SAVE_STATE", "true")
+              set_env("STOP_REPLY", "true")
+              sys.exit(0)
+
+          # الگوهای دستور:
+          # بک-آپ-1-https://...
+          # بک-آپ-2-https://...
+          # بک-آپ-2(5)-https://...
+          m = re.search(
+              r"بک[\s\-_]*آپ[\s\-_]*(1|2)(?:\s*\(\s*(\d{1,2})\s*\))?[\s\-_]+(https?://[^\s\)\]\>\"']+)",
+              norm_text
+          )
+
+          if not m:
+              # اگر فقط نوشته شده بود بک-آپ-https://... پیش‌فرض موتور ۱ باشد
+              m_fallback = re.search(r"بک[\s\-_]*آپ[\s\-_]+(https?://[^\s\)\]\>\"']+)", norm_text)
+              if not m_fallback:
+                  print("ℹ️ در این متن دستور معتبری برای بک‌آپ وجود نداشت. خروج بدون مصرف منابع.")
+                  sys.exit(0)
+              mode = "1"
+              loop_hours = 0
+              target_url = m_fallback.group(1).strip()
+          else:
+              mode = m.group(1)
+              loop_hours = int(m.group(2)) if m.group(2) else 0
+              target_url = m.group(3).strip()
+
+          if mode == "2" and loop_hours > 0:
+              loop_hours = max(1, min(10, loop_hours))
+              print(f"🔁 حالت اتوماسیون {loop_hours} ساعته برای موتور ۲ فعال و ذخیره می‌شود.")
+              state["enabled"] = True
+              state["interval_hours"] = loop_hours
+              state["url"] = target_url
+              state["sent_urls"] = state.get("sent_urls", [])
+              state_file.parent.mkdir(parents=True, exist_ok=True)
+              state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+              set_env("SAVE_STATE", "true")
+          elif mode == "1" and loop_hours > 0:
+              loop_hours = 0
+
+          print(f"✅ دستور معتبر شناسایی شد -> موتور: {mode} | لوپ: {loop_hours} ساعت | آدرس: {target_url}")
+          set_env("SHOULD_RUN", "true")
+          set_env("RUN_MODE", mode)
+          set_env("TARGET_URL", target_url)
+          set_env("LOOP_HOURS", str(loop_hours))
+          set_env("IS_SCHEDULED_RUN", "false")
+          PYTHON_EOF
+
+      - name: "🛑 ثبت توقف و پاسخ در Issue (در صورت دستور توقف)"
+        if: env.STOP_REPLY == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .automation/state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: توقف اتوماسیون بک‌آپ"
+            git push
+          fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            gh issue comment "$ISSUE_NUMBER" --body "🛑 **اتوماسیون لوپ متوقف شد.** دیگر پیام یا اسکرین‌شاتی در زمان‌بندی ساعتی ارسال نخواهد شد."
+          fi
+
+      - name: "📦 مرحله ۴: نصب ابزارها و موتور Google Chrome"
+        if: env.SHOULD_RUN == 'true'
+        run: |
+          echo "⏳ در حال نصب کتابخانه‌های پایتون و مرورگر Google Chrome..."
+          pip install --quiet playwright jdatetime beautifulsoup4 tzdata requests pillow
+          playwright install --with-deps chrome || playwright install --with-deps chromium
+          echo "✅ نصب موتور Google Chrome با موفقیت انجام شد."
+
+      - name: "⚡ مرحله ۵: اجرای موتور هوشمند (نسخه 1.0)"
+        if: env.SHOULD_RUN == 'true'
+        env:
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          RUBIKA_CHAT_ID: ${{ secrets.RUBIKA_CHAT_ID }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u - << 'PYTHON_EOF'
+          import os
+          import re
+          import sys
+          import json
+          import time
+          import html
+          import asyncio
+          import zipfile
+          from io import BytesIO
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse, quote
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          import requests
+          import jdatetime
+          from PIL import Image
+          from bs4 import BeautifulSoup
+          from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+
+          VERSION = "1.0"
+          RUN_MODE = os.environ.get("RUN_MODE", "1").strip()
+          TARGET_URL = os.environ.get("TARGET_URL", "").strip()
+          LOOP_HOURS = int(os.environ.get("LOOP_HOURS", "0") or "0")
+          IS_SCHEDULED = os.environ.get("IS_SCHEDULED_RUN", "false") == "true"
+
+          RUBIKA_TOKEN = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
+          RUBIKA_CHAT_ID = os.environ.get("RUBIKA_CHAT_ID", "").strip()
+
+          if RUN_MODE == "2" and (not RUBIKA_TOKEN or not RUBIKA_CHAT_ID):
+              print("❌ خطا: برای موتور ۲ باید RUBIKA_BOT_TOKEN و RUBIKA_CHAT_ID در Secrets تنظیم شده باشند!")
+              sys.exit(1)
+
+          def now_shamsi():
+              t_now = datetime.now(ZoneInfo("Asia/Tehran"))
+              s_now = jdatetime.datetime.fromgregorian(datetime=t_now)
+              return t_now, s_now
+
+          _, shamsi_start = now_shamsi()
+          shamsi_tag = shamsi_start.strftime("%Y-%m-%d_%H-%M-%S")
+          shamsi_readable = shamsi_start.strftime("%Y/%m/%d - ساعت %H:%M")
+
+          parsed_root = urlparse(TARGET_URL)
+          site_host = parsed_root.netloc.replace("www.", "")
+          safe_host = re.sub(r"[^a-zA-Z0-9.-]+", "_", site_host)
+
+          def normalize_netloc(netloc: str) -> str:
+              return netloc.lower().removeprefix("www.")
+
+          def is_index_or_homepage(url: str) -> bool:
+              p = urlparse(url).path.strip("/")
+              if not p:
+                  return True
+              parts = [x for x in p.split("/") if x]
+              # مسیرهای کوتاه مثل /fa یا /persian به عنوان صفحه بخش اصلی در نظر گرفته می‌شوند
+              if len(parts) == 1 and len(parts[0]) <= 12 and not re.search(r"\d{4,}", parts[0]):
+                  return True
+              return False
+
+          def sanitize_filename(text: str, max_len: int = 70) -> str:
+              cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", text)
+              cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+              return (cleaned or "article")[:max_len].rstrip("._ ")
+
+          # --- توابع رسمی API روبیکا (v3) ---
+          def rubika_post(method: str, payload: dict, retries: int = 3) -> dict:
+              url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
+              last_err = None
+              for attempt in range(1, retries + 1):
+                  try:
+                      r = requests.post(url, json=payload, timeout=25)
+                      r.raise_for_status()
+                      body = r.json()
+                      if isinstance(body, dict) and body.get("status") not in (None, "OK", "ok"):
+                          raise RuntimeError(f"خطای API روبیکا: {body}")
+                      return body.get("data", body) if isinstance(body, dict) else {}
+                  except Exception as e:
+                      last_err = e
+                      time.sleep(1.5 * attempt)
+              raise RuntimeError(f"خطا در متد {method}: {last_err}")
+
+          def rubika_send_message(text: str):
+              rubika_post("sendMessage", {"chat_id": RUBIKA_CHAT_ID, "text": text[:3900]})
+
+          def rubika_send_image(jpg_bytes: bytes, neutral_filename: str, caption: str):
+              req_data = rubika_post("requestSendFile", {"type": "Image"})
+              upload_url = req_data.get("upload_url")
+              if not upload_url:
+                  raise RuntimeError("آدرس upload_url از روبیکا دریافت نشد.")
+
+              file_id = None
+              last_err = None
+              for attempt in range(1, 4):
+                  try:
+                      up = requests.post(
+                          upload_url,
+                          files={"file": (neutral_filename, jpg_bytes, "image/jpeg")},
+                          timeout=45,
+                      )
+                      up.raise_for_status()
+                      up_json = up.json()
+                      up_data = up_json.get("data", up_json) if isinstance(up_json, dict) else {}
+                      file_id = up_data.get("file_id")
+                      if file_id:
+                          break
+                  except Exception as e:
+                      last_err = e
+                      time.sleep(1.5 * attempt)
+
+              if not file_id:
+                  raise RuntimeError(f"آپلود تصویر ناموفق بود: {last_err}")
+
+              rubika_post("sendFile", {
+                  "chat_id": RUBIKA_CHAT_ID,
+                  "file_id": file_id,
+                  "text": caption[:1000],
+              })
+              time.sleep(0.55)
+
+          def slice_screenshot_to_jpegs(png_bytes: bytes) -> list[bytes]:
+              """تیکه‌تیکه کردن هوشمند اسکرین‌شات با هم‌پوشانی تا خطی نصفه نشود + کیفیت بالا و حجم کم"""
+              img = Image.open(BytesIO(png_bytes)).convert("RGB")
+              width, height = img.size
+              slice_h = 2200
+              overlap = 90
+              step = slice_h - overlap
+              results = []
+
+              if height <= slice_h + 250:
+                  ranges = [(0, height)]
+              else:
+                  ranges = []
+                  y = 0
+                  while y < height:
+                      end_y = min(y + slice_h, height)
+                      ranges.append((y, end_y))
+                      if end_y >= height:
+                          break
+                      y += step
+
+              for top, bottom in ranges:
+                  crop = img.crop((0, top, width, bottom))
+                  buf = BytesIO()
+                  crop.save(buf, format="JPEG", quality=86, optimize=True, progressive=True)
+                  data = buf.getvalue()
+                  # اطمینان از زیر ۹ مگابایت بودن برای سقف ۱۰ مگابایتی روبیکا
+                  if len(data) > 9 * 1024 * 1024:
+                      buf = BytesIO()
+                      crop.save(buf, format="JPEG", quality=72, optimize=True)
+                      data = buf.getvalue()
+                  results.append(data)
+
+              return results
+
+          # --- توابع کنترل مرورگر ---
+          async def dismiss_popups_and_cookies(page) -> None:
+              selectors = [
+                  "button:has-text('پذیرفتن همه')",
+                  "button:has-text('قبول همه')",
+                  "button:has-text('موافقم')",
+                  "button:has-text('پذیرش')",
+                  "button:has-text('قبول')",
+                  "button:has-text('تایید')",
+                  "button:has-text('Accept All')",
+                  "button:has-text('Accept all')",
+                  "button:has-text('Accept')",
+                  "button:has-text('I Agree')",
+                  "button:has-text('Allow all')",
+                  "button:has-text('Got it')",
+                  "#onetrust-accept-btn-handler",
+                  "button#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+                  "button[aria-label*='Accept' i]",
+                  "button[aria-label*='Close' i]",
+                  "button[aria-label*='بستن']",
+                  "[class*='cookie'] button",
+                  "[id*='cookie'] button",
+                  "[class*='consent'] button",
+              ]
+              for sel in selectors:
+                  try:
+                      loc = page.locator(sel).first
+                      if await loc.is_visible(timeout=250):
+                          await loc.click(timeout=1000)
+                          await page.wait_for_timeout(250)
+                  except Exception:
+                      pass
+
+              try:
+                  await page.evaluate("""
+                      () => {
+                          const cookiePhrases = ['ما از کوکی', 'پذیرفتن همه', 'رد کردن همه', 'uses cookies', 'cookie policy'];
+                          document.querySelectorAll('div, section, aside, dialog').forEach(el => {
+                              const style = window.getComputedStyle(el);
+                              if (style.position === 'fixed' || style.position === 'sticky' || el.getAttribute('role') === 'dialog') {
+                                  const txt = (el.innerText || '').toLowerCase();
+                                  const cls = (el.className || '').toString().toLowerCase();
+                                  const id = (el.id || '').toLowerCase();
+                                  if (
+                                      cookiePhrases.some(p => txt.includes(p)) ||
+                                      cls.includes('cookie') || cls.includes('consent') ||
+                                      id.includes('cookie') || id.includes('onetrust')
+                                  ) {
+                                      if (txt.length < 750) el.remove();
+                                  }
+                              }
+                          });
+                      }
+                  """)
+              except Exception:
+                  pass
+
+          async def activate_dark_mode(page) -> None:
+              try:
+                  await page.evaluate("document.documentElement.style.colorScheme = 'dark';")
+                  is_light = await page.evaluate("""
+                      () => {
+                          const bg = window.getComputedStyle(document.body).backgroundColor;
+                          const m = bg.match(/\\d+/g);
+                          if (!m || m.length < 3) return false;
+                          const r = Number(m[0]), g = Number(m[1]), b = Number(m[2]);
+                          const a = m.length >= 4 ? Number(m[3]) : 1;
+                          if (a === 0) return false;
+                          return (r > 190 && g > 190 && b > 190);
+                      }
+                  """)
+                  if not is_light:
+                      return
+
+                  dark_selectors = [
+                      "[aria-label*='Switch to dark mode' i]",
+                      "[title*='Switch to dark mode' i]",
+                      "button:has-text('Switch to dark mode')",
+                      "[aria-label*='dark mode' i]",
+                      "[aria-label*='حالت تاریک']",
+                      "[aria-label*='تم تاریک']",
+                      "[aria-label*='شب']",
+                      "[title*='تاریک']",
+                      "button[class*='theme' i]",
+                      "[data-testid*='theme' i]",
+                  ]
+                  for sel in dark_selectors:
+                      try:
+                          btn = page.locator(sel).first
+                          if await btn.is_visible(timeout=300):
+                              await btn.click(timeout=1000)
+                              await page.wait_for_timeout(450)
+                              break
+                      except Exception:
+                          pass
+              except Exception:
+                  pass
+
+          async def expand_show_more_and_scroll(page, max_clicks: int = 12) -> int:
+              clicks_done = 0
+              more_selectors = [
+                  "button:has-text('نمایش موارد بیشتر')",
+                  "button:has-text('مشاهده بیشتر')",
+                  "button:has-text('بارگذاری بیشتر')",
+                  "button:has-text('مطالب بیشتر')",
+                  "a:has-text('نمایش موارد بیشتر')",
+                  "button:has-text('Show more')",
+                  "button:has-text('Load more')",
+              ]
+              for _ in range(max_clicks):
+                  await page.evaluate("""
+                      async () => {
+                          let y = 0;
+                          const h = document.body ? document.body.scrollHeight : 0;
+                          while (y < h) {
+                              y += 750;
+                              window.scrollTo(0, y);
+                              await new Promise(r => setTimeout(r, 85));
+                          }
+                      }
+                  """)
+                  await page.wait_for_timeout(350)
+
+                  clicked = False
+                  for sel in more_selectors:
+                      try:
+                          btn = page.locator(sel).last
+                          if await btn.is_visible(timeout=300):
+                              prev_h = await page.evaluate("document.body ? document.body.scrollHeight : 0")
+                              await btn.scroll_into_view_if_needed()
+                              await btn.click(timeout=1500)
+                              clicks_done += 1
+                              clicked = True
+                              await page.wait_for_timeout(1100)
+                              new_h = await page.evaluate("document.body ? document.body.scrollHeight : 0")
+                              if new_h <= prev_h:
+                                  clicked = False
+                              break
+                      except Exception:
+                          pass
+                  if not clicked:
+                      break
+
+              await page.evaluate("""
+                  async () => {
+                      window.scrollTo(0, 0);
+                      const imgs = Array.from(document.querySelectorAll('img'));
+                      await Promise.all(imgs.slice(0, 90).map(img => {
+                          if (img.complete) return Promise.resolve();
+                          return new Promise(res => {
+                              img.addEventListener('load', res, { once: true });
+                              img.addEventListener('error', res, { once: true });
+                              setTimeout(res, 2000);
+                          });
+                      }));
+                  }
+              """)
+              return clicks_done
+
+          async def open_clean_page(context, url: str, expand_clicks: int = 12):
+              page = await context.new_page()
+              blocked_hosts = (
+                  "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+                  "googlesyndication.com", "facebook.net", "hotjar.com",
+                  "clarity.ms", "taboola.com", "outbrain.com", "scorecardresearch.com"
+              )
+
+              async def route_handler(route):
+                  req = route.request
+                  u = req.url.lower()
+                  if (
+                      req.resource_type == "media"
+                      or any(ext in u for ext in (".m3u8", ".mp4", ".ts", ".mp3", ".webm"))
+                      or any(bh in u for bh in blocked_hosts)
+                  ):
+                      await route.abort()
+                  else:
+                      await route.continue_()
+
+              await page.route("**/*", route_handler)
+              try:
+                  await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+              except PlaywrightTimeoutError:
+                  pass
+              try:
+                  await page.wait_for_load_state("networkidle", timeout=8000)
+              except PlaywrightTimeoutError:
+                  pass
+
+              await page.wait_for_timeout(700)
+              await dismiss_popups_and_cookies(page)
+              await activate_dark_mode(page)
+              clicks = await expand_show_more_and_scroll(page, max_clicks=expand_clicks)
+              await dismiss_popups_and_cookies(page)
+              await activate_dark_mode(page)
+              return page, clicks
+
+          async def capture_mhtml_page(context, url: str, out_path: Path, is_main: bool = False, expand_clicks: int = 15):
+              page, clicks = await open_clean_page(context, url, expand_clicks=expand_clicks)
+              cdp = None
+              try:
+                  title = (await page.title() or "").strip()
+                  html_src = await page.content() if is_main else ""
+                  meta = await page.evaluate("""
+                      () => {
+                          const d = document.querySelector('meta[name="description"], meta[property="og:description"]');
+                          let desc = d ? (d.getAttribute('content') || '') : '';
+                          if (!desc) {
+                              const p = document.querySelector('article p, main p');
+                              if (p) desc = p.innerText || '';
+                          }
+                          const txt = (document.body ? document.body.innerText : '').slice(0, 1400);
+                          const hasLive = /live|liveblog|پوشش زنده|به‌روزرسانی زنده/i.test(location.href + ' ' + txt);
+                          return { desc: desc.trim().slice(0, 180), hasLive };
+                      }
+                  """)
+                  cdp = await context.new_cdp_session(page)
+                  snap = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
+                  mhtml = snap.get("data", "")
+                  if not mhtml:
+                      raise RuntimeError("خروجی MHTML خالی بود.")
+                  out_path.write_text(mhtml, encoding="utf-8")
+                  return title, html_src, " ".join((meta.get("desc") or "").split()), (bool(meta.get("hasLive")) or clicks > 0), clicks
+              finally:
+                  if cdp:
+                      try:
+                          await cdp.detach()
+                      except Exception:
+                          pass
+                  await page.close()
+
+          async def capture_screenshot_page(context, url: str, expand_clicks: int = 18):
+              page, clicks = await open_clean_page(context, url, expand_clicks=expand_clicks)
+              try:
+                  title = (await page.title() or "").strip()
+                  html_src = await page.content()
+                  # برای امنیت، اگر صفحه خیلی خیلی بلند بود حداکثر ارتفاع را روی ۱۵۰۰۰ پیکسل می‌گیریم یا کامل با اسلایس
+                  png_bytes = await page.screenshot(full_page=True, type="png")
+                  return title, html_src, png_bytes, clicks
+              finally:
+                  await page.close()
+
+          def extract_homepage_articles(homepage_html: str, base_url: str):
+              soup = BeautifulSoup(homepage_html, "html.parser")
+              root_netloc = normalize_netloc(urlparse(base_url).netloc)
+              ignore_prefixes = (
+                  "/login", "/signin", "/signup", "/register", "/search",
+                  "/about", "/contact", "/privacy", "/terms", "/cookies",
+                  "/tv", "/radio", "/programs", "/schedule",
+                  "/tag/", "/tags/", "/category/", "/author/", "/en", "/ar"
+              )
+              ignore_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".pdf", ".mp4", ".mp3", ".zip")
+              container = soup.find("main") or soup.body or soup
+              candidates, seen = [], set()
+
+              for a in container.find_all("a", href=True):
+                  if a.find_parent(["nav", "footer"]):
+                      continue
+                  raw_href = a["href"].strip()
+                  if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                      continue
+                  full_url = urljoin(base_url, raw_href)
+                  parsed = urlparse(full_url)
+                  clean_url = parsed._replace(fragment="").geturl()
+                  if parsed.scheme not in ("http", "https") or normalize_netloc(parsed.netloc) != root_netloc:
+                      continue
+                  path_lower = parsed.path.lower().rstrip("/")
+                  if not path_lower or path_lower == urlparse(base_url).path.lower().rstrip("/"):
+                      continue
+                  if any(path_lower.endswith(e) for e in ignore_exts):
+                      continue
+                  if any(path_lower == p or path_lower.startswith(p + "/") for p in ignore_prefixes):
+                      continue
+
+                  text = " ".join(a.get_text(" ", strip=True).split())
+                  if path_lower == "/live" and len(text) < 20:
+                      continue
+                  in_box = a.find_parent(["article", "h1", "h2", "h3", "h4"]) is not None
+                  looks_art = bool(re.search(r"/\d{6,}", path_lower)) or "live" in path_lower or path_lower.count("/") >= 2
+                  if len(text) < 12 and not (in_box and looks_art):
+                      continue
+                  if not text:
+                      text = path_lower.split("/")[-1] or "خبر"
+                  if clean_url not in seen:
+                      seen.add(clean_url)
+                      candidates.append({"url": clean_url, "title": text})
+              return candidates
+
+          def build_offline_hub(index_path: Path, homepage_file: str, saved_articles: list):
+              live_count = sum(1 for item in saved_articles if item.get("is_live"))
+              cards = []
+              for idx, item in enumerate(saved_articles, 1):
+                  t_esc = html.escape(item["title"])
+                  s_esc = html.escape(item.get("summary") or "")
+                  href = quote(f"articles/{item['filename']}")
+                  live_flag = "1" if item.get("is_live") else "0"
+                  badge = '<span class="badge live">🔴 پوشش زنده</span>' if item.get("is_live") else '<span class="badge normal">📰 گزارش / خبر</span>'
+                  sum_html = f'<p class="summary">{s_esc}</p>' if s_esc else ""
+                  cards.append(
+                      f'<a class="card" href="{href}" data-live="{live_flag}" data-search="{(t_esc + " " + s_esc).lower()}">'
+                      f'<div class="card-top"><span class="num">#{idx:02d}</span>{badge}</div>'
+                      f'<h3 class="title">{t_esc}</h3>{sum_html}</a>'
+                  )
+              cards_html = "\n".join(cards) if cards else '<p class="empty">موردی ذخیره نشد.</p>'
+              lines = [
+                  '<!DOCTYPE html>',
+                  '<html lang="fa" dir="rtl">',
+                  '<head>',
+                  '  <meta charset="UTF-8" />',
+                  '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
+                  f'  <title>آرشیو آفلاین {html.escape(site_host)} | {shamsi_readable}</title>',
+                  '  <style>',
+                  '    :root { color-scheme: dark; }',
+                  '    * { box-sizing: border-box; }',
+                  '    body { margin: 0; font-family: "Segoe UI", Tahoma, sans-serif; background: radial-gradient(circle at top right, #111c44, #060b19 55%); color: #f1f5f9; min-height: 100vh; padding: 24px 16px 48px; }',
+                  '    .wrap { max-width: 1120px; margin: 0 auto; }',
+                  '    .hero { background: linear-gradient(135deg, rgba(23, 37, 84, 0.92), rgba(15, 23, 42, 0.94)); border: 1px solid rgba(96, 165, 250, 0.2); border-radius: 20px; padding: 24px; margin-bottom: 20px; }',
+                  '    .hero-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px; }',
+                  '    h1 { margin: 0; font-size: 21px; color: #fff; }',
+                  '    .sub { margin: 4px 0 0; font-size: 13px; color: #94a3b8; }',
+                  '    .btn-home { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; padding: 12px 20px; border-radius: 12px; font-weight: bold; }',
+                  '    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 18px; }',
+                  '    .stat { background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148, 163, 184, 0.14); border-radius: 12px; padding: 12px; }',
+                  '    .search { width: 100%; padding: 14px; border-radius: 12px; border: 1px solid rgba(96, 165, 250, 0.25); background: rgba(15, 23, 42, 0.9); color: #fff; margin-bottom: 16px; }',
+                  '    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }',
+                  '    .card { display: flex; flex-direction: column; gap: 8px; text-decoration: none; background: rgba(18, 27, 54, 0.85); border: 1px solid rgba(96, 165, 250, 0.18); border-radius: 14px; padding: 16px; color: #f1f5f9; }',
+                  '    .card:hover { border-color: #60a5fa; }',
+                  '    .card-top { display: flex; justify-content: space-between; align-items: center; }',
+                  '    .num { font-size: 12px; color: #93c5fd; background: rgba(37, 99, 235, 0.2); padding: 4px 9px; border-radius: 8px; }',
+                  '    .badge { font-size: 11px; padding: 4px 9px; border-radius: 999px; }',
+                  '    .badge.live { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }',
+                  '    .badge.normal { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }',
+                  '    .title { margin: 0; font-size: 15px; line-height: 1.6; color: #fff; }',
+                  '    .summary { margin: 0; font-size: 12.5px; color: #94a3b8; }',
+                  '  </style>',
+                  '</head>',
+                  '<body>',
+                  '  <div class="wrap">',
+                  '    <div class="hero">',
+                  '      <div class="hero-top">',
+                  f'        <div><h1>📡 آرشیو آفلاین {html.escape(site_host)}</h1><p class="sub">نسخه {VERSION} | {html.escape(shamsi_readable)}</p></div>',
+                  f'        <a class="btn-home" href="{quote(f"articles/{homepage_file}")}">🏠 باز کردن صفحه اصلی سایت</a>',
+                  '      </div>',
+                  '      <div class="stats">',
+                  f'        <div class="stat">📚 تعداد کل صفحات: <b>{len(saved_articles)}</b></div>',
+                  f'        <div class="stat">🔴 پوشش‌های زنده: <b>{live_count}</b></div>',
+                  '      </div>',
+                  '    </div>',
+                  '    <input class="search" id="searchBox" type="text" placeholder="🔍 جستجو در تیتر اخبار..." oninput="filterCards()" />',
+                  '    <div class="grid" id="articleList">',
+                  f'      {cards_html}',
+                  '    </div>',
+                  '  </div>',
+                  '  <script>',
+                  '    function filterCards() {',
+                  '      const q = document.getElementById("searchBox").value.trim().toLowerCase();',
+                  '      document.querySelectorAll("#articleList .card").forEach(el => {',
+                  '        el.style.display = (el.getAttribute("data-search") || "").includes(q) ? "flex" : "none";',
+                  '      });',
+                  '    }',
+                  '  </script>',
+                  '</body>',
+                  '</html>',
+              ]
+              index_path.write_text("\n".join(lines), encoding="utf-8")
+
+          async def run_engine_1(context):
+              print("============================================================")
+              print(f"📦 موتور ۱ فعال شد (آرشیو آفلاین ZIP در Releases) | آدرس: {TARGET_URL}")
+              print("============================================================")
+              work_dir = Path("backup_output")
+              articles_dir = work_dir / "articles"
+              articles_dir.mkdir(parents=True, exist_ok=True)
+              is_home = is_index_or_homepage(TARGET_URL)
+              main_fname = "00_صفحه_اصلی.mhtml" if is_home else "01_صفحه_هدف.mhtml"
+
+              print("🌐 در حال دریافت صفحه اصلی/هدف (تم تاریک + حذف کوکی + نمایش موارد بیشتر)...")
+              title, html_src, summary, is_live, clicks = await capture_mhtml_page(
+                  context, TARGET_URL, articles_dir / main_fname, is_main=True, expand_clicks=25
+              )
+              print(f"✅ ذخیره شد: articles/{main_fname} (بخش‌های بیشتر بازشده: {clicks})")
+
+              saved_articles = []
+              if is_home:
+                  links = extract_homepage_articles(html_src, TARGET_URL)
+                  total = len(links)
+                  print(f"🔍 تعداد {total} مقاله در صفحه اصلی پیدا شد. شروع دریافت موازی...")
+                  sem = asyncio.Semaphore(4)
+
+                  async def worker(idx: int, item: dict):
+                      fname = f"{idx:03d}_{sanitize_filename(item['title'])}.mhtml"
+                      async with sem:
+                          try:
+                              p_title, _, p_sum, p_live, _ = await capture_mhtml_page(
+                                  context, item["url"], articles_dir / fname, is_main=False, expand_clicks=15
+                              )
+                              final_title = p_title if len(p_title) > len(item["title"]) and "404" not in p_title else item["title"]
+                              print(f"   [{idx}/{total}] ✅ {final_title[:55]}")
+                              return {"idx": idx, "title": final_title, "filename": fname, "summary": p_sum, "is_live": p_live}
+                          except Exception as e:
+                              print(f"   [{idx}/{total}] ⚠️ رد شد: {e}")
+                              return None
+
+                  res = await asyncio.gather(*[worker(i, it) for i, it in enumerate(links, 1)])
+                  saved_articles = sorted([r for r in res if r], key=lambda x: x["idx"])
+              else:
+                  saved_articles.append({"idx": 1, "title": title or "صفحه ذخیره شده", "filename": main_fname, "summary": summary, "is_live": is_live})
+
+              build_offline_hub(work_dir / "شروع_اینجا.html", main_fname, saved_articles)
+              zip_filename = f"backup_{safe_host}_{shamsi_tag}.zip"
+              with zipfile.ZipFile(zip_filename, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for fp in sorted(work_dir.rglob("*")):
+                      if fp.is_file():
+                          zf.write(fp, arcname=fp.relative_to(work_dir))
+
+              zip_mb = round(Path(zip_filename).stat().st_size / (1024 * 1024), 2)
+              print(f"🗜️ فایل زیپ ساخته شد: {zip_filename} ({zip_mb} مگابایت)")
+
+              gh_env = os.environ.get("GITHUB_ENV")
+              if gh_env:
+                  with open(gh_env, "a", encoding="utf-8") as ef:
+                      ef.write(f"ZIP_FILE={zip_filename}\n")
+                      ef.write(f"SHAMSI_TAG=backup-{shamsi_tag}\n")
+                      ef.write(f"SHAMSI_READABLE={shamsi_readable}\n")
+                      ef.write(f"ARTICLES_COUNT={len(saved_articles)}\n")
+                      ef.write(f"ZIP_SIZE_MB={zip_mb}\n")
+                      ef.write(f"SITE_HOST={site_host}\n")
+
+          async def run_engine_2(context):
+              print("============================================================")
+              print(f"🤖 موتور ۲ فعال شد (اسکرین‌شات برش‌خورده و ارسال به روبیکا) | آدرس: {TARGET_URL}")
+              print("============================================================")
+
+              state_file = Path(".automation/state.json")
+              state = {}
+              if state_file.exists():
+                  try:
+                      state = json.loads(state_file.read_text(encoding="utf-8"))
+                  except Exception:
+                      state = {}
+
+              sent_urls = set(state.get("sent_urls", [])) if (IS_SCHEDULED and LOOP_HOURS > 0) else set()
+              is_home = is_index_or_homepage(TARGET_URL)
+
+              print("🌐 در حال اسکرین‌شات کامل از صفحه اصلی/هدف (تم تاریک + بدون کوکی)...")
+              main_title, main_html, main_png, main_clicks = await capture_screenshot_page(
+                  context, TARGET_URL, expand_clicks=(12 if is_home else 25)
+              )
+              main_slices = slice_screenshot_to_jpegs(main_png)
+              total_images_sent = 0
+              pages_sent = 0
+
+              _, s_now = now_shamsi()
+              stamp_main = s_now.strftime("%Y-%m-%d_%H-%M-%S")
+              date_text = s_now.strftime("%Y/%m/%d - %H:%M")
+
+              for part_idx, jpg_data in enumerate(main_slices, 1):
+                  # نام فایل کاملاً خنثی و امن فقط با تاریخ شمسی و ساعت-دقیقه-ثانیه پایانی
+                  neutral_name = f"{stamp_main}_{part_idx:02d}.jpg"
+                  cap = (
+                      f"📅 {date_text}\n"
+                      f"🌐 منبع: {site_host}\n"
+                      f"📰 {main_title[:160]}\n"
+                      f"🧩 تصویر {part_idx} از {len(main_slices)}"
+                  )
+                  rubika_send_image(jpg_data, neutral_name, cap)
+                  total_images_sent += 1
+              pages_sent += 1
+              print(f"✅ صفحه اصلی ارسال شد ({len(main_slices)} تصویر با نام {stamp_main}_xx.jpg).")
+
+              if is_home:
+                  links = extract_homepage_articles(main_html, TARGET_URL)
+                  # اگر لوپ ساعتی است، اخبار تکراری که قبلاً ارسال شده را رد کن (به‌جز صفحات زنده)
+                  target_links = []
+                  for item in links:
+                      is_live_url = "live" in item["url"].lower()
+                      if IS_SCHEDULED and item["url"] in sent_urls and not is_live_url:
+                          continue
+                      target_links.append(item)
+
+                  print(f"🔍 تعداد {len(target_links)} خبر/مقاله برای ارسال اسکرین‌شات آماده است...")
+                  for idx, item in enumerate(target_links, 1):
+                      print(f"   [{idx}/{len(target_links)}] 📸 پردازش: {item['title'][:55]}...")
+                      try:
+                          a_title, _, a_png, _ = await capture_screenshot_page(context, item["url"], expand_clicks=18)
+                          slices = slice_screenshot_to_jpegs(a_png)
+                          _, s_art = now_shamsi()
+                          stamp_art = s_art.strftime("%Y-%m-%d_%H-%M-%S")
+                          date_art = s_art.strftime("%Y/%m/%d - %H:%M")
+                          final_title = a_title or item["title"]
+
+                          for p_i, jpg_data in enumerate(slices, 1):
+                              neutral_name = f"{stamp_art}_{p_i:02d}.jpg"
+                              cap = (
+                                  f"📅 {date_art}\n"
+                                  f"🌐 {site_host}\n"
+                                  f"📰 {final_title[:180]}\n"
+                                  f"🧩 بخش {p_i} از {len(slices)}"
+                              )
+                              rubika_send_image(jpg_data, neutral_name, cap)
+                              total_images_sent += 1
+
+                          pages_sent += 1
+                          sent_urls.add(item["url"])
+                          print(f"   [{idx}/{len(target_links)}] ✅ ارسال شد ({len(slices)} تصویر | نام: {stamp_art}_xx.jpg)")
+                      except Exception as e:
+                          print(f"   [{idx}/{len(target_links)}] ⚠️ خطا در این مورد (رد شد): {e}")
+
+              _, s_end = now_shamsi()
+              end_readable = s_end.strftime("%Y/%m/%d - ساعت %H:%M:%S")
+              loop_note = f"\n🔁 اجرای خودکار بعدی: حدود {LOOP_HOURS} ساعت پس از اتمام این دور." if LOOP_HOURS > 0 else ""
+              rubika_send_message(
+                  f"✅ گزارش پایان ارسال (نسخه {VERSION})\n"
+                  f"🌐 سایت: {site_host}\n"
+                  f"📅 زمان اتمام: {end_readable}\n"
+                  f"📄 صفحات ارسال‌شده: {pages_sent}\n"
+                  f"🖼️ مجموع تصاویر ارسالی: {total_images_sent}"
+                  f"{loop_note}"
+              )
+
+              # به‌روزرسانی وضعیت زمان پایان برای الگوریتم ضدتداخل لوپ
+              if LOOP_HOURS > 0 or state.get("enabled"):
+                  state["enabled"] = True if LOOP_HOURS > 0 else state.get("enabled", False)
+                  if LOOP_HOURS > 0:
+                      state["interval_hours"] = LOOP_HOURS
+                  state["url"] = TARGET_URL
+                  state["last_finished_ts"] = time.time()
+                  state["last_finished_shamsi"] = end_readable
+                  # نگهداری نهایتاً ۵۰۰ لینک اخیر تا فایل وضعیت سبک بماند
+                  state["sent_urls"] = list(sent_urls)[-500:]
+                  state_file.parent.mkdir(parents=True, exist_ok=True)
+                  state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                  gh_env = os.environ.get("GITHUB_ENV")
+                  if gh_env:
+                      with open(gh_env, "a", encoding="utf-8") as ef:
+                          ef.write("SAVE_STATE=true\n")
+
+              gh_env = os.environ.get("GITHUB_ENV")
+              if gh_env:
+                  with open(gh_env, "a", encoding="utf-8") as ef:
+                      ef.write(f"SENT_PAGES={pages_sent}\n")
+                      ef.write(f"SENT_IMAGES={total_images_sent}\n")
+                      ef.write(f"END_SHAMSI={end_readable}\n")
+                      ef.write(f"SITE_HOST={site_host}\n")
+
+          async def main():
+              async with async_playwright() as p:
+                  launch_args = [
+                      "--disable-blink-features=AutomationControlled",
+                      "--no-sandbox",
+                      "--disable-dev-shm-usage",
+                  ]
+                  try:
+                      browser = await p.chromium.launch(channel="chrome", headless=True, args=launch_args)
+                      print("🟢 موتور Google Chrome با موفقیت راه‌اندازی شد.")
+                  except Exception:
+                      browser = await p.chromium.launch(headless=True, args=launch_args)
+                      print("🟡 موتور Chromium راه‌اندازی شد.")
+
+                  context = await browser.new_context(
+                      color_scheme="dark",
+                      locale="fa-IR",
+                      timezone_id="Asia/Tehran",
+                      viewport={"width": 1366, "height": 900},
+                      user_agent=(
+                          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/131.0.0.0 Safari/537.36"
+                      ),
+                  )
+                  await context.add_init_script(
+                      "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                  )
+                  try:
+                      if RUN_MODE == "1":
+                          await run_engine_1(context)
+                      else:
+                          await run_engine_2(context)
+                  finally:
+                      await browser.close()
+
+          asyncio.run(main())
+          PYTHON_EOF
+
+      - name: "☁️ مرحله ۶ (موتور ۱): انتشار فایل زیپ در Releases"
+        if: env.SHOULD_RUN == 'true' && env.RUN_MODE == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          echo "🚀 در حال انتشار در Releases: $SHAMSI_TAG ..."
+          RELEASE_URL=$(gh release create "$SHAMSI_TAG" "$ZIP_FILE" \
+            --title "بک‌آپ $SITE_HOST | $SHAMSI_READABLE (نسخه 1.0)" \
+            --notes "📦 **بک‌آپ کامل آفلاین سایت (موتور ۱ - نسخه 1.0)**
+          - 🌐 **آدرس:** $TARGET_URL
+          - 📅 **تاریخ شمسی:** $SHAMSI_READABLE
+          - 📚 **تعداد صفحات:** $ARTICLES_COUNT
+          - 💾 **حجم زیپ:** $ZIP_SIZE_MB مگابایت
+
+          فایل زیپ را اکسترکت کرده و فایل **\`شروع_اینجا.html\`** را با **Google Chrome** باز کنید.")
+          echo "✅ منتشر شد: $RELEASE_URL"
+          if [ -n "$ISSUE_NUMBER" ]; then
+            gh issue comment "$ISSUE_NUMBER" --body "✅ **بک‌آپ آفلاین (موتور ۱) با موفقیت انجام شد!**
+          - 📅 **تاریخ شمسی:** $SHAMSI_READABLE
+          - 📚 **تعداد صفحات:** $ARTICLES_COUNT
+          - 💾 **حجم فایل زیپ:** $ZIP_SIZE_MB مگابایت
+          - 🔗 **لینک دانلود از Releases:** $RELEASE_URL"
+          fi
+
+      - name: "💾 مرحله ۶ (موتور ۲): ذخیره وضعیت اتوماسیون و گزارش در Issue"
+        if: env.SHOULD_RUN == 'true' && env.RUN_MODE == '2'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          if [ "$SAVE_STATE" = "true" ] && [ -f ".automation/state.json" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git pull --rebase || true
+            git add .automation/state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: به‌روزرسانی وضعیت اتوماسیون روبیکا"
+              git push
+            fi
+          fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            gh issue comment "$ISSUE_NUMBER" --body "✅ **ارسال به روبیکا (موتور ۲) با موفقیت انجام شد!**
+          - 🌐 **سایت:** $SITE_HOST
+          - 📅 **زمان پایان:** $END_SHAMSI
+          - 📄 **صفحات ارسالی:** $SENT_PAGES
+          - 🖼️ **مجموع تصاویر ارسالی:** $SENT_IMAGES"
+          fi
+
+      - name: "✅ مرحله ۷: پایان موفقیت‌آمیز عملیات"
+        if: env.SHOULD_RUN == 'true'
+        run: |
+          echo "🎉 تمام مراحل با موفقیت کامل انجام شد و تیک سبز خورد!"
