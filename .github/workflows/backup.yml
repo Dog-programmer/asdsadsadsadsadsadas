@@ -2,7 +2,7 @@ name: "سیستم هوشمند بک‌آپ و ربات روبیکا (نسخه 1.
 
 on:
   schedule:
-    # بررسی سبک ساعتی برای موتور ۱ و موتور ۲ (در صورت نرسیدن زمان، در ۳ ثانیه بسته می‌شود)
+    # بررسی سبک ساعتی برای موتور ۱ و موتور ۲ (در صورت نبود فایل کش، در ۳ ثانیه بسته می‌شود)
     - cron: "0 * * * *"
   issues:
     types: [opened]
@@ -70,8 +70,6 @@ jobs:
           import time
           import urllib.request
           from pathlib import Path
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
 
           PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -84,44 +82,33 @@ jobs:
                   with open(gh_env, "a", encoding="utf-8") as f:
                       f.write(f"{key}={val}\n")
 
-          def empty_engine_state() -> dict:
-              return {
-                  "enabled": False,
-                  "interval_hours": 0,
-                  "urls": [],
-                  "sent_urls": [],
-                  "last_finished_ts": 0,
-                  "last_finished_shamsi": "",
-                  "stopped_at": "",
-              }
+          def load_state(state_file: Path) -> dict:
+              if not state_file.exists():
+                  return {"engines": {}}
+              try:
+                  raw = json.loads(state_file.read_text(encoding="utf-8"))
+              except Exception:
+                  return {"engines": {}}
 
-          def load_normalized_state(state_file: Path) -> dict:
-              raw = {}
-              if state_file.exists():
-                  try:
-                      raw = json.loads(state_file.read_text(encoding="utf-8"))
-                  except Exception:
-                      raw = {}
+              if isinstance(raw.get("engines"), dict):
+                  return {"engines": dict(raw["engines"])}
 
-              engines = raw.get("engines") if isinstance(raw.get("engines"), dict) else {}
-              state = {
-                  "engines": {
-                      "1": {**empty_engine_state(), **(engines.get("1") or {})},
-                      "2": {**empty_engine_state(), **(engines.get("2") or {})},
-                  }
-              }
               # مهاجرت خودکار فرمت قدیمی به موتور ۱ در صورت وجود
-              if "engines" not in raw and (raw.get("enabled") or raw.get("urls") or raw.get("url")):
+              if raw.get("enabled") or raw.get("urls") or raw.get("url"):
                   old_urls = raw.get("urls") or ([raw["url"]] if raw.get("url") else [])
-                  state["engines"]["1"].update({
-                      "enabled": bool(raw.get("enabled", False)),
-                      "interval_hours": int(raw.get("interval_hours", 0) or 0),
-                      "urls": old_urls,
-                      "sent_urls": raw.get("sent_urls", []),
-                      "last_finished_ts": float(raw.get("last_finished_ts", 0) or 0),
-                      "last_finished_shamsi": raw.get("last_finished_shamsi", ""),
-                  })
-              return state
+                  return {
+                      "engines": {
+                          "1": {
+                              "enabled": bool(raw.get("enabled", False)),
+                              "interval_hours": int(raw.get("interval_hours", 0) or 0),
+                              "urls": old_urls,
+                              "sent_urls": raw.get("sent_urls", []),
+                              "last_finished_ts": float(raw.get("last_finished_ts", 0) or 0),
+                              "last_finished_shamsi": raw.get("last_finished_shamsi", ""),
+                          }
+                      }
+                  }
+              return {"engines": {}}
 
           def post_issue_comment(issue_num: str, text: str):
               token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -166,6 +153,7 @@ jobs:
 
           set_env("SHOULD_RUN", "false")
           set_env("SAVE_STATE", "false")
+          set_env("DELETE_STATE", "false")
           set_env("STOP_REPLY", "false")
           set_env("IS_ISSUE_TRIGGER", "false")
 
@@ -179,14 +167,18 @@ jobs:
                   sys.exit(1)
 
           state_file = Path(".automation/state.json")
-          state = load_normalized_state(state_file)
 
-          # حالت ۱: بررسی زمان‌بندی ساعتی (schedule) برای موتور ۱ و موتور ۲
+          # حالت ۱: بررسی زمان‌بندی ساعتی (schedule)
           if event_name == "schedule":
+              if not state_file.exists():
+                  print("⏸️ فایل کش اتوماسیون وجود ندارد (غیرفعال است). خروج سریع!")
+                  sys.exit(0)
+
+              state = load_state(state_file)
               due_tasks = []
               now_ts = time.time()
               for eid in ("1", "2"):
-                  eng = state["engines"][eid]
+                  eng = state["engines"].get(eid) or {}
                   if not eng.get("enabled"):
                       print(f"⏸️ موتور {eid}: غیرفعال است.")
                       continue
@@ -254,23 +246,34 @@ jobs:
               else:
                   stop_ids = ["1", "2"]
 
-              now_iso = datetime.now(ZoneInfo("Asia/Tehran")).isoformat()
-              for sid in stop_ids:
-                  state["engines"][sid] = empty_engine_state()
-                  state["engines"][sid]["stopped_at"] = now_iso
-
-              state_file.parent.mkdir(parents=True, exist_ok=True)
-              state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
               stop_label = " و ".join(f"موتور {sid}" for sid in stop_ids)
-              print(f"🛑 دستور توقف و پاک‌سازی کش برای {stop_label} ثبت شد.")
-              set_env("SAVE_STATE", "true")
+
+              if state_file.exists():
+                  state = load_state(state_file)
+                  for sid in stop_ids:
+                      state["engines"].pop(sid, None)
+
+                  # فقط موتورهای فعال را نگه دار؛ اگر هیچ موتور فعالی نماند کل فایل و پوشه کش پاک شود!
+                  remaining_active = {
+                      k: v for k, v in state["engines"].items()
+                      if isinstance(v, dict) and v.get("enabled") and v.get("urls")
+                  }
+                  if not remaining_active:
+                      print(f"🧹 دستور توقف ({stop_label}): هیچ موتور فعالی باقی نماند؛ کل کش .automation/state.json حذف می‌شود.")
+                      set_env("DELETE_STATE", "true")
+                  else:
+                      state["engines"] = remaining_active
+                      state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                      print(f"🛑 دستور توقف ({stop_label}): کش موتور متوقف‌شده پاک شد و موتور فعال باقی‌مانده حفظ گردید.")
+                      set_env("SAVE_STATE", "true")
+              else:
+                  print(f"🧹 دستور توقف ({stop_label}): کشی از قبل وجود نداشت (هیچ فایلی ساخته نشد).")
+
               set_env("STOP_REPLY", "true")
               set_env("STOP_TARGETS_TEXT", stop_label)
               sys.exit(0)
 
-          # استخراج دستورهای موتور ۱ و موتور ۲:
-          # بک-آپ-(url1,url2)-(تایم)-5  یا  بک-آپ-1-(url1,url2)-(تایم)-1  یا  بک-آپ-2-(url1,url2)-(تایم)-10
+          # استخراج دستورهای موتور ۱ و موتور ۲
           pattern = re.compile(
               r"بک[\s\-_]*آپ[\s\-_]*(?:([12])[\s\-_]*)?\(\s*([^()]+?)\s*\)(?:[\s\-_]*\(\s*تایم\s*\)[\s\-_]*\(?\s*(\d{1,2})\s*\)?)?"
           )
@@ -293,7 +296,6 @@ jobs:
                   "loop_hours": loop_hours,
               }
 
-          # پشتیبانی لینک مستقیم بدون پرانتز (اختصاص به موتور ۱)
           if not tasks_map:
               m_single = re.search(r"(https?://[^\s\)\]\>\"']+)", norm_text)
               if m_single:
@@ -314,7 +316,7 @@ jobs:
                   "• `بک-آپ-(لینک1,لینک2)` ← موتور ۱ (فوری)\n"
                   "• `بک-آپ-(لینک1,لینک2)-(تایم)-5` ← موتور ۱ با لوپ (۱، ۵ یا ۱۰ ساعت)\n"
                   "• `بک-آپ-2-(لینک1,لینک2)-(تایم)-1` ← موتور ۲ با لیست و تایم مجزا\n"
-                  "• `بک-آپ-توقف(1)` یا `بک-آپ-توقف(2)` یا `بک-آپ-توقف(1,2)` ← توقف و پاک‌سازی کش"
+                  "• `بک-آپ-توقف(1)` یا `بک-آپ-توقف(2)` یا `بک-آپ-توقف(1,2)` ← توقف و پاک‌سازی کامل کش"
               )
               print(err_msg)
               if is_issue:
@@ -322,6 +324,7 @@ jobs:
               sys.exit(1)
 
           run_tasks = [tasks_map[k] for k in sorted(tasks_map.keys())]
+          state = load_state(state_file)
           any_loop = False
           for t in run_tasks:
               eid = t["engine_id"]
@@ -330,15 +333,20 @@ jobs:
               if lh > 0:
                   any_loop = True
                   print(f"🔁 موتور {eid}: اتوماسیون لوپ هر {lh} ساعت روی {len(u_list)} آدرس فعال شد.")
-                  state["engines"][eid]["enabled"] = True
-                  state["engines"][eid]["interval_hours"] = lh
-                  state["engines"][eid]["urls"] = u_list
-                  state["engines"][eid]["stopped_at"] = ""
-                  state["engines"][eid].setdefault("sent_urls", [])
+                  prev_sent = (state["engines"].get(eid) or {}).get("sent_urls", [])
+                  state["engines"][eid] = {
+                      "enabled": True,
+                      "interval_hours": lh,
+                      "urls": u_list,
+                      "sent_urls": prev_sent,
+                      "last_finished_ts": (state["engines"].get(eid) or {}).get("last_finished_ts", 0),
+                      "last_finished_shamsi": (state["engines"].get(eid) or {}).get("last_finished_shamsi", ""),
+                  }
               print(f"✅ موتور {eid} تایید شد -> تعداد آدرس‌ها: {len(u_list)} | تایم لوپ: {lh} ساعت")
               for idx, u in enumerate(u_list, 1):
                   print(f"   [موتور {eid} - لینک {idx}] {u}")
 
+          # فایل کش فقط زمانی ساخته/ذخیره می‌شود که دستور تایم‌دار داشته باشیم
           if any_loop:
               state_file.parent.mkdir(parents=True, exist_ok=True)
               state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -349,7 +357,7 @@ jobs:
           set_env("IS_SCHEDULED_RUN", "false")
           PYTHON_EOF
 
-      - name: "🛑 پاک‌سازی کش، ثبت توقف و اطلاع در روبیکا (و کامنت در صورت درگاه اول)"
+      - name: "🛑 پاک‌سازی کامل کش در مخزن، ثبت توقف و اطلاع در روبیکا"
         if: env.STOP_REPLY == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
@@ -361,13 +369,25 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           rm -rf shots_queue
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .automation/state.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: توقف و پاک‌سازی کش اتوماسیون"
-            git pull --rebase || true
-            git push
+          if [ "$DELETE_STATE" = "true" ]; then
+            rm -rf .automation
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A .automation
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: حذف کامل فایل کش اتوماسیون"
+              git pull --rebase || true
+              git push
+            fi
+          elif [ "$SAVE_STATE" = "true" ] && [ -f ".automation/state.json" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .automation/state.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: پاک‌سازی موتور متوقف‌شده از کش"
+              git pull --rebase || true
+              git push
+            fi
           fi
           python - << 'PY_STOP'
           import os, urllib.request, json
@@ -375,10 +395,12 @@ jobs:
           token = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
           chat_id = os.environ.get("RUBIKA_CHAT_ID", "").strip()
           targets = os.environ.get("STOP_TARGETS_TEXT", "موتور 1 و 2").strip()
+          deleted_all = os.environ.get("DELETE_STATE", "false") == "true"
+          extra = "فایل کش (.automation/state.json) به‌طور کامل از مخزن حذف شد." if deleted_all else "کش موتور متوقف‌شده پاک شد و موتور فعال دیگر حفظ گردید."
           stop_text = (
               f"🛑 دستور توقف و پاک‌سازی کش موقت (نسخه 1.0)\n"
               f"⚙️ بخش متوقف‌شده: {targets}\n"
-              f"🧹 کش موقت و صف لینک‌های ذخیره‌شده به حالت اولیه پاک شد و تا ارسال دستور جدید اجرا نخواهد شد."
+              f"🧹 {extra}"
           )
           if token and chat_id:
               req = urllib.request.Request(
@@ -500,31 +522,16 @@ jobs:
           def is_root_homepage(url: str) -> bool:
               return urlparse(url).path.strip("/") == ""
 
-          def empty_engine_state() -> dict:
-              return {
-                  "enabled": False,
-                  "interval_hours": 0,
-                  "urls": [],
-                  "sent_urls": [],
-                  "last_finished_ts": 0,
-                  "last_finished_shamsi": "",
-                  "stopped_at": "",
-              }
-
-          def load_normalized_state(state_file: Path) -> dict:
-              raw = {}
-              if state_file.exists():
-                  try:
-                      raw = json.loads(state_file.read_text(encoding="utf-8"))
-                  except Exception:
-                      raw = {}
-              engines = raw.get("engines") if isinstance(raw.get("engines"), dict) else {}
-              return {
-                  "engines": {
-                      "1": {**empty_engine_state(), **(engines.get("1") or {})},
-                      "2": {**empty_engine_state(), **(engines.get("2") or {})},
-                  }
-              }
+          def load_state(state_file: Path) -> dict:
+              if not state_file.exists():
+                  return {"engines": {}}
+              try:
+                  raw = json.loads(state_file.read_text(encoding="utf-8"))
+                  if isinstance(raw.get("engines"), dict):
+                      return {"engines": dict(raw["engines"])}
+              except Exception:
+                  pass
+              return {"engines": {}}
 
           def github_reply_issue(text: str):
               if not (IS_ISSUE_TRIGGER and GITHUB_TOKEN and REPO_FULL and TARGET_ISSUE_NUMBER):
@@ -599,7 +606,6 @@ jobs:
 
           # --- الگوریتم تشخیص تصویر سفید/خالی و برش باکیفیت ---
           def analyze_image_blankness(img: Image.Image) -> tuple[bool, float, float]:
-              """بررسی سفید یا تک‌رنگ بودن تصویر با آنالیز آماری پیکسل‌ها"""
               thumb = img.convert("L").resize((240, max(240, min(900, int(240 * img.height / max(img.width, 1))))))
               hist = thumb.histogram()
               total_px = sum(hist) or 1
@@ -613,7 +619,6 @@ jobs:
               return analyze_image_blankness(img)
 
           def slice_screenshot_to_jpegs(png_bytes: bytes) -> list[bytes]:
-              """برش ۱۷۲۰×۱۸۵۰ با کیفیت حداکثری (quality=95, subsampling=0) و حذف برش‌های سفید انتهایی"""
               img = Image.open(BytesIO(png_bytes)).convert("RGB")
               width, height = img.size
               slice_h = 1850
@@ -635,7 +640,6 @@ jobs:
 
               for idx, (top, bottom) in enumerate(ranges):
                   crop = img.crop((0, top, width, bottom))
-                  # اگر برش آخر فقط فضای سفیدِ خالیِ انتهای صفحه بود و بخش‌های قبلی وجود دارند، ارسال نشود
                   if idx > 0 and idx == len(ranges) - 1:
                       _, nw_ratio, sd = analyze_image_blankness(crop)
                       if nw_ratio > 0.992 and sd < 2.0:
@@ -731,7 +735,7 @@ jobs:
               prev_sig = None
               stable_hits = 0
 
-              for step in range(18):
+              for _ in range(18):
                   try:
                       metrics = await page.evaluate("""
                           () => {
@@ -788,7 +792,6 @@ jobs:
                   prev_sig = sig
                   await page.wait_for_timeout(900)
 
-              # صبر نهایی برای لود کامل فونت‌ها و رندر فریم‌های مرورگر
               try:
                   await page.evaluate("""
                       async () => {
@@ -888,7 +891,7 @@ jobs:
                   return False
 
           async def activate_light_mode(page) -> None:
-              """فعال‌سازی امن تم روشن (بدون رنگ‌آمیزی مخرب divهای شفاف)"""
+              """فعال‌سازی امن تم روشن بدون رنگ‌آمیزی مخرب divهای شفاف"""
               try:
                   await page.evaluate("document.documentElement.style.colorScheme = 'light';")
                   if not await is_page_dark(page):
@@ -919,7 +922,6 @@ jobs:
                       except Exception:
                           pass
 
-                  # اگر سایت دکمه تم روشن نداشت و نمودار نداشت، فقط پس‌زمینه ریشه را روشن کن (هرگز div را دست نزن!)
                   if await is_page_dark(page):
                       has_charts = await page.evaluate("document.querySelectorAll('canvas, svg').length > 4")
                       if not has_charts and "radar." not in page.url.lower():
@@ -1013,7 +1015,6 @@ jobs:
               return clicks_done
 
           async def stitched_scroll_screenshot(page) -> bytes:
-              """پشتیبان تمام‌صفحه برای صفحات بسیار بلند با مخفی‌سازی موقت هدر چسبان در برش‌های پایینی"""
               total_h = await page.evaluate("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, 900)")
               vp_h = VIEWPORT_HEIGHT
               stitched = Image.new("RGB", (VIEWPORT_WIDTH * DEVICE_SCALE, total_h * DEVICE_SCALE), (255, 255, 255))
@@ -1089,7 +1090,6 @@ jobs:
                       await activate_light_mode(page)
                       await recover_if_client_error(page)
 
-                      # آوردن تب به رو، تایید لود کامل صفحه و گرفتن عکس بدون تداخل تب‌های موازی
                       async with paint_lock:
                           try:
                               await page.bring_to_front()
@@ -1164,9 +1164,8 @@ jobs:
               return candidates
 
           async def phase1_capture_all():
-              """فاز ۱: اجرای موتورهای خواسته‌شده با الگوریتم ضدصفحه سفید و حفظ ترتیب دقیق لینک‌ها"""
               state_file = Path(".automation/state.json")
-              state = load_normalized_state(state_file)
+              state = load_state(state_file)
 
               queue_dir = Path("shots_queue")
               if queue_dir.exists():
@@ -1237,7 +1236,7 @@ jobs:
                       eid = task["engine_id"]
                       urls = task["urls"]
                       loop_hours = int(task["loop_hours"] or 0)
-                      eng_state = state["engines"][eid]
+                      eng_state = state["engines"].get(eid) or {}
                       sent_urls = set(eng_state.get("sent_urls", [])) if (IS_SCHEDULED and loop_hours > 0) else set()
                       queue_items = []
                       total_bytes = 0
@@ -1369,7 +1368,6 @@ jobs:
               return results_by_engine, state, state_file, engine_name
 
           def phase2_send_calmly(results_by_engine, state, state_file, engine_name):
-              """فاز ۲: ارسال تصاویر به همراه حجم هر عکس و ثبت مجموع حجم کل در گزارش نهایی"""
               grand_pages = 0
               grand_imgs = 0
               grand_bytes = 0
@@ -1427,7 +1425,7 @@ jobs:
                   t_end, s_end = now_shamsi()
                   end_readable = s_end.strftime("%Y/%m/%d - ساعت %H:%M:%S")
 
-                  eng_state = state["engines"][eid]
+                  eng_state = state["engines"].get(eid) or {}
                   active_loop = 0
                   if loop_hours > 0:
                       active_loop = loop_hours
@@ -1439,15 +1437,16 @@ jobs:
                       next_readable = format_next_run_shamsi(t_end, active_loop)
                       next_run_line = f"\n🔁 اجرای خودکار بعدی موتور {eid} (هر {active_loop} ساعت): {next_readable}"
 
+                  # فایل کش فقط برای دستورات تایم‌دار یا لوپ‌های فعال به‌روزرسانی/ساخته می‌شود
                   if loop_hours > 0 or (IS_SCHEDULED and eng_state.get("enabled")):
-                      if loop_hours > 0:
-                          eng_state["enabled"] = True
-                          eng_state["interval_hours"] = loop_hours
-                          eng_state["urls"] = task["urls"]
-                          eng_state["stopped_at"] = ""
-                      eng_state["last_finished_ts"] = time.time()
-                      eng_state["last_finished_shamsi"] = end_readable
-                      eng_state["sent_urls"] = list(sent_urls)[-600:]
+                      state["engines"][eid] = {
+                          "enabled": True,
+                          "interval_hours": active_loop,
+                          "urls": task["urls"] if loop_hours > 0 else eng_state.get("urls", task["urls"]),
+                          "sent_urls": list(sent_urls)[-600:],
+                          "last_finished_ts": time.time(),
+                          "last_finished_shamsi": end_readable,
+                      }
                       state_dirty = True
 
                   block = (
@@ -1500,7 +1499,7 @@ jobs:
             python -u /tmp/backup_engine.py
           fi
 
-      - name: "💾 مرحله ۶: ذخیره وضعیت اتوماسیون لوپ"
+      - name: "💾 مرحله ۶: ذخیره وضعیت اتوماسیون لوپ (در صورت نیاز)"
         if: env.SHOULD_RUN == 'true'
         run: |
           if [ "$SAVE_STATE" = "true" ] && [ -f ".automation/state.json" ]; then
