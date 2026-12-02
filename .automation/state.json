@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "interval_hours": 5,
   "urls": [
     "https://www.iranintl.com/finance",
@@ -10,5 +10,6 @@
   ],
   "sent_urls": [],
   "last_finished_ts": 1796240296.9904304,
-  "last_finished_shamsi": "1405/09/11 - ساعت 23:08:16"
+  "last_finished_shamsi": "1405/09/11 - ساعت 23:08:16",
+  "stopped_at": "2026-12-02T23:12:17.949960+03:30"
 }
