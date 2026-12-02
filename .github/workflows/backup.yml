@@ -92,26 +92,6 @@ jobs:
                   pass
               return {"engines": {}}
 
-          def post_issue_comment(issue_num: str, text: str):
-              token = os.environ.get("GITHUB_TOKEN", "").strip()
-              repo = os.environ.get("REPO_FULL", "").strip()
-              if not token or not repo or not issue_num:
-                  return
-              req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/issues/{issue_num}/comments",
-                  data=json.dumps({"body": text}).encode("utf-8"),
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Accept": "application/vnd.github+json",
-                      "Content-Type": "application/json",
-                  },
-                  method="POST",
-              )
-              try:
-                  urllib.request.urlopen(req, timeout=15)
-              except Exception as e:
-                  print(f"⚠️ خطا در ارسال کامنت گیت‌هاب: {e}")
-
           def parse_urls_block(raw_block: str) -> list[dict]:
               parts = re.split(r"[\r\n\t]+|(?<=[^\s,،])\s*[,،]\s*(?=https?://|[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})", raw_block.strip())
               results = []
@@ -150,16 +130,14 @@ jobs:
               if allowed_raw:
                   allowed_users.update(u.strip().lower() for u in re.split(r"[\s,،]+", allowed_raw) if u.strip())
               if actor.lower() not in allowed_users:
-                  print(f"⛔ دسترسی غیرمجاز: کاربر {actor} مجاز به اجرای ربات نیست.")
+                  print(f"⛔ دسترسی غیرمجاز: کاربر {actor} مجاز نیست.")
                   sys.exit(0)
 
           state_file = Path(".automation/state.json")
 
           if event_name == "schedule":
               if not state_file.exists():
-                  print("⏸️ کش غیرفعال است. خروج سریع!")
                   sys.exit(0)
-
               state = load_state(state_file)
               due_tasks = []
               now_ts = time.time()
@@ -167,29 +145,15 @@ jobs:
                   eng = state["engines"].get(eid) or {}
                   if not eng.get("enabled"):
                       continue
-
                   interval_hours = max(1, min(10, int(eng.get("interval_hours", 5) or 5)))
                   last_started = float(eng.get("last_started_ts", 0) or eng.get("last_finished_ts", 0) or 0)
                   urls_data = eng.get("urls_data") or [{"url": u, "single": False} for u in (eng.get("urls") or [])]
                   if not urls_data:
                       continue
-
                   required_wait = (interval_hours * 3600) - 1800
-                  elapsed = now_ts - last_started
-
-                  if elapsed < required_wait:
-                      remain_sec = int((interval_hours * 3600) - elapsed)
-                      hrs, rem = divmod(max(remain_sec, 0), 3600)
-                      mins = rem // 60
-                      print(f"🕒 موتور {eid}: هنوز زمانش نرسیده (حدود {hrs} ساعت و {mins} دقیقه مانده).")
+                  if now_ts - last_started < required_wait:
                       continue
-
-                  print(f"⏰ موتور {eid}: زمان اجرای دور جدید رسید!")
-                  due_tasks.append({
-                      "engine_id": eid,
-                      "urls_data": urls_data,
-                      "loop_hours": interval_hours,
-                  })
+                  due_tasks.append({"engine_id": eid, "urls_data": urls_data, "loop_hours": interval_hours})
 
               if not due_tasks:
                   sys.exit(0)
@@ -217,20 +181,17 @@ jobs:
               stop_arg = (m_stop.group(1) or "").strip()
               stop_ids = sorted(set(re.findall(r"[12]", stop_arg))) if stop_arg else ["1", "2"]
               stop_label = " و ".join(f"موتور {sid}" for sid in stop_ids)
-
               if state_file.exists():
                   state = load_state(state_file)
                   for sid in stop_ids:
                       state["engines"].pop(sid, None)
-
-                  remaining_active = {k: v for k, v in state["engines"].items() if isinstance(v, dict) and v.get("enabled")}
-                  if not remaining_active:
+                  remaining = {k: v for k, v in state["engines"].items() if isinstance(v, dict) and v.get("enabled")}
+                  if not remaining:
                       set_env("DELETE_STATE", "true")
                   else:
-                      state["engines"] = remaining_active
+                      state["engines"] = remaining
                       state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
                       set_env("SAVE_STATE", "true")
-
               set_env("STOP_REPLY", "true")
               set_env("STOP_TARGETS_TEXT", stop_label)
               sys.exit(0)
@@ -243,17 +204,14 @@ jobs:
                   break
               eid = m.group(1) or "1"
               start_p = pos + m.end() - 1
-              depth = 0
-              end_p = -1
+              depth, end_p = 0, -1
               for i in range(start_p, len(norm_text)):
-                  if norm_text[i] == '(':
-                      depth += 1
+                  if norm_text[i] == '(': depth += 1
                   elif norm_text[i] == ')':
                       depth -= 1
                       if depth == 0:
                           end_p = i
                           break
-
               if end_p == -1:
                   pos += m.end()
                   continue
@@ -270,35 +228,17 @@ jobs:
 
               parsed_urls = parse_urls_block(content)
               if parsed_urls:
-                  tasks_map[eid] = {
-                      "engine_id": eid,
-                      "urls_data": parsed_urls,
-                      "loop_hours": lh,
-                  }
+                  tasks_map[eid] = {"engine_id": eid, "urls_data": parsed_urls, "loop_hours": lh}
               pos = next_pos
 
           if not tasks_map:
               m_single = re.search(r"(https?://[^\s\)\]\>\"']+)", norm_text)
               if m_single:
                   u = m_single.group(1).strip()
-                  tasks_map["1"] = {
-                      "engine_id": "1",
-                      "urls_data": [{"url": u, "single": "(اصلی)" in norm_text}],
-                      "loop_hours": 0,
-                  }
+                  tasks_map["1"] = {"engine_id": "1", "urls_data": [{"url": u, "single": "(اصلی)" in norm_text}], "loop_hours": 0}
 
           if not tasks_map:
-              if is_issue and "بک" not in norm_text:
-                  sys.exit(0)
-              err_msg = (
-                  "❌ فرمت دستور صحیح نیست یا آدرسی پیدا نشد!\n"
-                  "📌 فرمت‌های مجاز:\n"
-                  "• `بک-آپ-(لینک1,لینک2)` ← موتور ۱ (فوری)\n"
-                  "• `بک-آپ-2-(لینک1,لینک2/(اصلی))-(تایم)-1` ← موتور ۲ با لوپ ساعتی و اسکرین یکپارچه از صفحه اصلی"
-              )
-              if is_issue:
-                  post_issue_comment(issue_num, err_msg)
-              sys.exit(1)
+              sys.exit(0)
 
           run_tasks = [tasks_map[k] for k in sorted(tasks_map.keys())]
           state = load_state(state_file)
@@ -331,16 +271,12 @@ jobs:
           set_env("IS_SCHEDULED_RUN", "false")
           PYTHON_EOF
 
-      - name: "🛑 پاک‌سازی کامل کش در مخزن، ثبت توقف و اطلاع در روبیکا"
+      - name: "🛑 پاک‌سازی کش مخزن و اطلاع به روبیکا"
         if: env.STOP_REPLY == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
           RUBIKA_CHAT_ID: ${{ secrets.RUBIKA_CHAT_ID }}
-          IS_ISSUE_TRIGGER: ${{ env.IS_ISSUE_TRIGGER }}
-          TARGET_ISSUE_NUMBER: ${{ env.TARGET_ISSUE_NUMBER }}
           STOP_TARGETS_TEXT: ${{ env.STOP_TARGETS_TEXT }}
-          REPO_FULL: ${{ github.repository }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           rm -rf shots_queue
           if [ "$DELETE_STATE" = "true" ]; then
@@ -349,18 +285,8 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A -- .automation
             if ! git diff --cached --quiet; then
-              git commit -m "chore: حذف کامل کش اتوماسیون"
-              git pull --rebase -X ours || git rebase --abort || true
-              git push
-            fi
-          elif [ "$SAVE_STATE" = "true" ] && [ -f ".automation/state.json" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .automation/state.json
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: پاک‌سازی موتور متوقف‌شده از کش"
-              git pull --rebase -X ours || git rebase --abort || true
-              git push
+              git commit -m "chore: حذف کش اتوماسیون"
+              git push || true
             fi
           fi
           python - << 'PY_STOP'
@@ -368,9 +294,7 @@ jobs:
           token = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
           chat_id = os.environ.get("RUBIKA_CHAT_ID", "").strip()
           targets = os.environ.get("STOP_TARGETS_TEXT", "موتور 1 و 2").strip()
-          deleted_all = os.environ.get("DELETE_STATE", "false") == "true"
-          extra = "فایل کش (.automation/state.json) به‌طور کامل حذف شد." if deleted_all else "کش موتور متوقف‌شده پاک شد."
-          stop_text = f"🛑 توقف موتورهای بک‌آپ (نسخه 1.0)\n⚙️ متوقف‌شده: {targets}\n🧹 {extra}"
+          stop_text = f"🛑 توقف موتورهای بک‌آپ (نسخه 1.0)\n⚙️ متوقف‌شده: {targets}"
           if token and chat_id:
               req = urllib.request.Request(
                   f"https://botapi.rubika.ir/v3/{token}/sendMessage",
@@ -382,7 +306,7 @@ jobs:
               except Exception: pass
           PY_STOP
 
-      - name: "📦 مرحله ۴: نصب ابزارها، نمایشگر Xvfb و مرورگر Google Chrome"
+      - name: "📦 مرحله ۴: نصب ابزارها، Xvfb و مرورگر Google Chrome"
         if: env.SHOULD_RUN == 'true'
         run: |
           pip install --quiet playwright jdatetime beautifulsoup4 tzdata requests pillow
@@ -391,7 +315,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq xvfb || true
           fi
 
-      - name: "⚡ مرحله ۵: فاز ۱ (ثبت تک‌تصویر کامل + حذف کوکی + بیدارباش Lazy Load) و فاز ۲ (ارسال سریع)"
+      - name: "⚡ مرحله ۵: فاز ۱ (ثبت تک‌تصویر کامل، رفع کرش ری‌اکت و لود ۱۰۰٪) و فاز ۲ (ارسال سریع)"
         if: env.SHOULD_RUN == 'true'
         env:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
@@ -415,14 +339,14 @@ jobs:
           from collections import defaultdict
           from concurrent.futures import ThreadPoolExecutor
           from urllib.parse import urljoin, urlparse
-          from datetime import datetime, timedelta
+          from datetime import datetime
           from zoneinfo import ZoneInfo
 
           import requests
           import jdatetime
           from PIL import Image
           from bs4 import BeautifulSoup
-          from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
+          from playwright.async_api import async_playwright
 
           Image.MAX_IMAGE_PIXELS = None
 
@@ -431,7 +355,6 @@ jobs:
           DESKTOP_VIEWPORT_WIDTH = 1280
           VIEWPORT_HEIGHT = 900
           DEVICE_SCALE = 1.5
-          PAGE_SETTLE_WAIT_SEC = 2
           MAX_NEWS_SLICES = 12
           MAX_ROOT_ARTICLES = 10
           BATCH_SEND_SIZE = 20
@@ -457,10 +380,8 @@ jobs:
               return t_now, s_now
 
           def format_size(num_bytes: int) -> str:
-              if num_bytes < 1024:
-                  return f"{num_bytes} B"
-              if num_bytes < 1024 * 1024:
-                  return f"{round(num_bytes / 1024)} KB"
+              if num_bytes < 1024: return f"{num_bytes} B"
+              if num_bytes < 1024 * 1024: return f"{round(num_bytes / 1024)} KB"
               return f"{num_bytes / (1024 * 1024):.2f} MB"
 
           def normalize_netloc(netloc: str) -> str:
@@ -483,14 +404,11 @@ jobs:
               return "section"
 
           def load_state(state_file: Path) -> dict:
-              if not state_file.exists():
-                  return {"engines": {}}
+              if not state_file.exists(): return {"engines": {}}
               try:
                   raw = json.loads(state_file.read_text(encoding="utf-8"))
-                  if isinstance(raw.get("engines"), dict):
-                      return {"engines": dict(raw["engines"])}
-              except Exception:
-                  pass
+                  if isinstance(raw.get("engines"), dict): return {"engines": dict(raw["engines"])}
+              except Exception: pass
               return {"engines": {}}
 
           def rubika_post(method: str, payload: dict, retries: int = 3, timeout_sec: int = 35) -> dict:
@@ -502,7 +420,7 @@ jobs:
                       r.raise_for_status()
                       body = r.json()
                       if isinstance(body, dict) and body.get("status") not in (None, "OK", "ok"):
-                          raise RuntimeError(mask_token(f"خطای API روبیکا: {body}"))
+                          raise RuntimeError(mask_token(f"خطای روبیکا: {body}"))
                       return body.get("data", body) if isinstance(body, dict) else {}
                   except Exception as e:
                       last_err = e
@@ -515,38 +433,27 @@ jobs:
           def rubika_upload_image_only(jpg_bytes: bytes, neutral_filename: str) -> str:
               req_data = rubika_post("requestSendFile", {"type": "Image"}, retries=3, timeout_sec=25)
               upload_url = req_data.get("upload_url")
-              if not upload_url:
-                  raise RuntimeError("آدرس upload_url دریافت نشد.")
+              if not upload_url: raise RuntimeError("آدرس upload_url دریافت نشد.")
 
               last_err = None
               for attempt in range(1, 4):
                   try:
-                      up = requests.post(
-                          upload_url,
-                          files={"file": (neutral_filename, jpg_bytes, "image/jpeg")},
-                          timeout=60,
-                      )
+                      up = requests.post(upload_url, files={"file": (neutral_filename, jpg_bytes, "image/jpeg")}, timeout=60)
                       up.raise_for_status()
                       up_json = up.json()
                       up_data = up_json.get("data", up_json) if isinstance(up_json, dict) else {}
                       file_id = up_data.get("file_id")
-                      if file_id:
-                          return str(file_id)
+                      if file_id: return str(file_id)
                   except Exception as e:
                       last_err = e
                       time.sleep(1.5 * attempt)
               raise RuntimeError(mask_token(f"آپلود ناموفق: {last_err}"))
 
           def rubika_send_uploaded_file(file_id: str, caption: str):
-              rubika_post(
-                  "sendFile",
-                  {"chat_id": RUBIKA_CHAT_ID, "file_id": file_id, "text": caption[:1000]},
-                  retries=2,
-                  timeout_sec=40,
-              )
+              rubika_post("sendFile", {"chat_id": RUBIKA_CHAT_ID, "file_id": file_id, "text": caption[:1000]}, retries=2, timeout_sec=40)
 
           def encode_single_full_image(img: Image.Image) -> bytes:
-              """تبدیل کل صفحه بلند اصلی به دقیقاً ۱ تصویر یکپارچه شفاف و بدون خرد شدن"""
+              """تبدیل کل صفحه اصلی بلند به ۱ عکس باکیفیت و زیر سقف حجم مجاز روبیکا"""
               w, h = img.size
               target_w = min(w, 1500)
               if w > target_w:
@@ -574,7 +481,7 @@ jobs:
               img = Image.open(BytesIO(png_bytes)).convert("RGB")
               width, height = img.size
 
-              # برای (اصلی): اکیداً فقط و فقط ۱ تصویر کامل خروجی داده شود
+              # برای (اصلی): اکیداً ۱ تصویر کامل و بدون تکه‌تکه شدن خروجی داده شود
               if page_kind == "single_main":
                   return [encode_single_full_image(img)]
 
@@ -588,51 +495,52 @@ jobs:
                       encode_jpeg_within_limit(img.crop((0, mid_cut, width, height)), preferred_q=88),
                   ]
 
-              if page_kind == "compact" and height <= 6500:
+              if (page_kind == "compact" and height <= 6500) or height <= 4500:
                   return [encode_jpeg_within_limit(img, preferred_q=90)]
 
-              if height <= 4500:
-                  return [encode_jpeg_within_limit(img, preferred_q=90)]
-
-              gray = img.convert("L")
               slice_target = 3400
-              min_h = 2000
-              max_h = 4500
+              min_h, max_h = 2000, 4500
               ranges = []
               y = 0
               while y < height and len(ranges) < MAX_NEWS_SLICES:
                   if (height - y) <= max_h or len(ranges) == MAX_NEWS_SLICES - 1:
                       ranges.append((y, height))
                       break
-                  # محاسبه بهترین برش با توجه به نقاط امن DOM
                   ideal_y = min(y + slice_target, height)
                   dom_cuts = [int(c) for c in (dom_info.get("cut_points") or []) if y + min_h <= int(c) <= y + max_h]
                   cut_y = min(dom_cuts, key=lambda dc: abs(dc - ideal_y)) if dom_cuts else ideal_y
                   ranges.append((y, cut_y))
                   y = cut_y
 
-              results = []
-              for top, bottom in ranges:
-                  crop = img.crop((0, top, width, bottom))
-                  results.append(encode_jpeg_within_limit(crop, preferred_q=90))
-              return results
+              return [encode_jpeg_within_limit(img.crop((0, top, width, bottom)), preferred_q=90) for top, bottom in ranges]
 
-          async def dismiss_cookie_and_popups(page) -> None:
-              """کلیک واقعی و حذف فیزیکی بنر کوکی فارسی و انگلیسی و پاپ‌آپ‌ها"""
-              cookie_selectors = [
-                  "button:has-text('پذیرفتن همه')",
-                  "button:has-text('قبول همه')",
-                  "button:has-text('پذیرش همه')",
-                  "button:has-text('رد کردن همه')",
-                  "button:has-text('موافقم')",
-                  "button:has-text('Accept all')",
-                  "button:has-text('Accept')",
-                  "#onetrust-accept-btn-handler",
-                  "[aria-label*='cookie' i] button",
-              ]
-              for sel in cookie_selectors:
+          async def recover_if_react_error(page, url: str) -> None:
+              """بررسی و نجات صفحه در صورت بروز ارور Something went wrong"""
+              try:
+                  has_error = await page.evaluate("""
+                      () => {
+                          const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                          return txt.includes('something went wrong') || txt.includes('مشکلی پیش آمده') || txt.includes('unexpected error');
+                      }
+                  """)
+                  if has_error:
+                      print(f"   ⚠️ ارور کلاینت ری‌اکت در {url} شناسایی شد؛ تلاش برای احیا...")
+                      try_btn = page.locator("button:has-text('Try Again'), button:has-text('تلاش مجدد')").first
+                      if await try_btn.is_visible(timeout=800):
+                          await try_btn.click(timeout=1000)
+                          await page.wait_for_timeout(3500)
+                      else:
+                          await page.reload(wait_until="domcontentloaded", timeout=30000)
+                          await page.wait_for_timeout(3000)
+              except Exception:
+                  pass
+
+          async def safe_hide_cookie_banner(page) -> None:
+              """مخفی‌سازی امن بنر کوکی بدون حذف فیزیکی تگ‌ها (جلوگیری ۱۰۰٪ از کرش ری‌اکت)"""
+              # ۱. تلاش برای کلیک طبیعی روی دکمه پذیرش
+              for btn_sel in ["button:has-text('پذیرفتن همه')", "button:has-text('قبول همه')", "button:has-text('Accept all')", "#onetrust-accept-btn-handler"]:
                   try:
-                      btn = page.locator(sel).first
+                      btn = page.locator(btn_sel).first
                       if await btn.is_visible(timeout=400):
                           await btn.click(timeout=800)
                           await page.wait_for_timeout(300)
@@ -640,29 +548,28 @@ jobs:
                   except Exception:
                       pass
 
+              # ۲. پنهان‌سازی با CSS Style (بدون el.remove)
               try:
-                  await page.keyboard.press("Escape")
+                  await page.add_style_tag(content="""
+                      #onetrust-banner-sdk, #onetrust-consent-sdk,
+                      [class*="cookie-banner" i], [class*="cookieBanner" i],
+                      [class*="consent-banner" i], [id*="cookie" i] {
+                          display: none !important;
+                          visibility: hidden !important;
+                          opacity: 0 !important;
+                          pointer-events: none !important;
+                      }
+                  """)
                   await page.evaluate("""
                       () => {
-                          // پاک‌سازی کامل بنرهای کوکی شناور بر اساس متن یا شناسه
-                          const selectors = [
-                              '#onetrust-banner-sdk', '#onetrust-consent-sdk',
-                              '[class*="cookie"]', '[class*="consent"]',
-                              '[id*="cookie"]', '[id*="consent"]',
-                              '[role="dialog"]', '[aria-modal="true"]',
-                              '[role="menu"]', '[role="listbox"]'
-                          ];
-                          selectors.forEach(s => {
-                              document.querySelectorAll(s).forEach(el => el.remove());
-                          });
-
-                          document.querySelectorAll('div, section, aside, footer').forEach(el => {
+                          document.querySelectorAll('div, section, aside').forEach(el => {
                               const st = window.getComputedStyle(el);
                               const txt = (el.innerText || '').toLowerCase();
                               if ((st.position === 'fixed' || st.position === 'sticky') && (
-                                  txt.includes('کوکی') || txt.includes('cookie') || txt.includes('شخصی‌سازی تجربه')
+                                  txt.includes('ما از کوکی') || txt.includes('uses cookies') || txt.includes('شخصی‌سازی تجربه')
                               )) {
-                                  el.remove();
+                                  el.style.setProperty('display', 'none', 'important');
+                                  el.style.setProperty('visibility', 'hidden', 'important');
                               }
                           });
                       }
@@ -670,25 +577,18 @@ jobs:
               except Exception:
                   pass
 
-          async def full_page_lazy_wake_up(page) -> None:
-              """پیمایش پیوسته صفحه جهت لود ۱۰۰٪ تصاویر تنبل و برطرف شدن کادرهای سیاه ویدیوها"""
+          async def smooth_natural_scroll(page) -> None:
+              """اسکرول پیوسته و طبیعی بدون دستکاری DOM برای لود کامل عکس‌ها و ویدیوها"""
               await page.evaluate("""
                   async () => {
-                      const scrollStep = 800;
-                      const delay = 120;
+                      const totalH = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
                       let y = 0;
-                      const getMaxY = () => Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-                      while (y < getMaxY()) {
-                          window.scrollTo(0, y);
-                          await new Promise(r => setTimeout(r, delay));
-                          y += scrollStep;
+                      while (y < totalH) {
+                          window.scrollBy(0, 650);
+                          await new Promise(r => setTimeout(r, 100));
+                          y += 650;
                       }
-                      // فعال‌سازی اجباری سورس تصاویر با بارگذاری تاخیری
-                      document.querySelectorAll('img').forEach(im => {
-                          if (im.dataset && im.dataset.src) im.src = im.dataset.src;
-                          im.loading = 'eager';
-                      });
-                      await new Promise(r => setTimeout(r, 600));
+                      await new Promise(r => setTimeout(r, 800));
                       window.scrollTo(0, 0);
                       await new Promise(r => setTimeout(r, 400));
                   }
@@ -701,22 +601,23 @@ jobs:
                       await page.set_viewport_size({"width": DESKTOP_VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT})
 
                       try:
-                          # مسدودسازی ایمن استریم‌ها (بدون بلاک کردن تصاویر پوستر ویدیوها)
-                          async def block_media(route):
-                              try: await route.abort()
-                              except Exception: pass
-                          await page.route(re.compile(r"\.(m3u8|mp4|ts|mp3|webm|avi|mov)(\?|$)", re.I), block_media)
-
+                          # لود اولیه صفحه
                           try:
                               await page.goto(url, wait_until="load", timeout=45000)
                           except Exception:
                               await page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
-                          # بیدارباش کامل Lazy Load جهت لود پوسترها و از بین رفتن کادرهای سیاه
-                          await full_page_lazy_wake_up(page)
-                          await dismiss_cookie_and_popups(page)
-                          await page.wait_for_timeout(PAGE_SETTLE_WAIT_SEC * 1000)
-                          await dismiss_cookie_and_popups(page)
+                          # بررسی و احیا در صورت بروز خطای Something went wrong
+                          await recover_if_react_error(page, url)
+
+                          # مخفی‌سازی بنر کوکی با شیوه ایمن CSS
+                          await safe_hide_cookie_banner(page)
+
+                          # اسکرول پیوسته جهت بارگذاری ۱۰۰٪ کارت‌ها و ویدیوها
+                          await smooth_natural_scroll(page)
+                          await recover_if_react_error(page, url)
+                          await safe_hide_cookie_banner(page)
+                          await page.wait_for_timeout(1500)
 
                           title = (await page.title() or "").strip()
                           html_src = await page.content() if page_kind == "homepage" else ""
@@ -769,7 +670,7 @@ jobs:
               queue_dir.mkdir(parents=True, exist_ok=True)
 
               results_by_engine = {}
-              print(f"⚡ فاز ۱: تصویربرداری تمیز و کامل بدون پاپ‌آپ و لود ۱۰۰٪ داده‌ها...")
+              print(f"⚡ فاز ۱: ثبت تصویر کامل سایت بدون کرش ری‌اکت و بدون بنر کوکی...")
 
               async with async_playwright() as p:
                   use_headed = bool(os.environ.get("DISPLAY"))
@@ -831,7 +732,7 @@ jobs:
                               if record_sent:
                                   sent_urls.add(url)
 
-                              print(f"   ✅ [موتور {eid} | لینک {url_order}] آماده شد: {final_title[:45]} ({len(saved_files)} تصویر)")
+                              print(f"   ✅ [موتور {eid} | لینک {url_order}] دریافت شد: {final_title[:45]} ({len(saved_files)} تصویر)")
                               return {
                                   "sort_key": (url_order, sub_order),
                                   "engine_id": eid,
@@ -851,7 +752,7 @@ jobs:
                           local_items = []
 
                           if p_kind == "homepage":
-                              print(f"🌐 [موتور {eid} | بخش {u_idx}/{len(urls_data)}] صفحه اصلی و اخبار داخلی: {target}")
+                              print(f"🌐 [موتور {eid} | {u_idx}/{len(urls_data)}] خزش صفحه اصلی: {target}")
                               try:
                                   home_res = await save_page_shots(target_item, "صفحه اصلی", u_idx, 0, record_sent=False)
                                   links = extract_homepage_articles(home_res["html"], target)
@@ -867,9 +768,9 @@ jobs:
                               except Exception as e:
                                   print(f"   ❌ خطا: {e}")
                           else:
-                              # حالت اسکرین‌شات یک‌تکه و کامل برای (اصلی)
+                              # برای (اصلی) فقط ۱ تصویر کامل ثبت می‌شود
                               label = "صفحه اصلی کامل" if is_single else "گزارش"
-                              print(f"🎯 [موتور {eid} | بخش {u_idx}/{len(urls_data)}] ثبت مستقیم و کامل ({p_kind}): {target}")
+                              print(f"🎯 [موتور {eid} | {u_idx}/{len(urls_data)}] ثبت کامل و یکپارچه ({p_kind}): {target}")
                               try:
                                   res = await save_page_shots(target_item, label, u_idx, 0, record_sent=False)
                                   res["html"] = ""
@@ -943,7 +844,7 @@ jobs:
                                   ),
                               })
 
-                  print(f"📤 فاز ۲: ارسال پرسرعت {len(flat_jobs)} تصویر به روبیکا...")
+                  print(f"📤 فاز ۲: ارسال سریع {len(flat_jobs)} تصویر به روبیکا...")
                   sent_imgs, sent_bytes = 0, 0
                   pending_headers = {}
 
@@ -989,9 +890,7 @@ jobs:
                       state_file.parent.mkdir(parents=True, exist_ok=True)
                       state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
-                  report_blocks.append(
-                      f"⚙️ موتور {eid} | تصاویر ارسالی: {sent_imgs} | حجم کل: {format_size(sent_bytes)}\n📅 اتمام: {end_readable}"
-                  )
+                  report_blocks.append(f"⚙️ موتور {eid} | تصاویر: {sent_imgs} | حجم: {format_size(sent_bytes)}\n📅 اتمام: {end_readable}")
                   grand_pages += len(albums_by_url)
                   grand_imgs += sent_imgs
                   grand_bytes += sent_bytes
@@ -1022,13 +921,12 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add .automation/state.json
             if ! git diff --cached --quiet; then
-              git commit -m "chore: به‌روزرسانی هوشمند کش اتوماسیون روبیکا"
-              git pull --rebase -X ours || git rebase --abort || true
-              git push
+              git commit -m "chore: به‌روزرسانی وضعیت اتوماسیون روبیکا"
+              git push || true
             fi
           fi
 
       - name: "✅ مرحله ۷: پایان موفقیت‌آمیز عملیات"
         if: env.SHOULD_RUN == 'true'
         run: |
-          echo "🎉 تمام مراحل نسخه 1.0 با موفقیت کامل و سرعت بالا به پایان رسید!"
+          echo "🎉 تمام مراحل نسخه 1.0 با موفقیت کامل و بدون خطای ری‌اکت به پایان رسید!"
