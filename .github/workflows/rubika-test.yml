@@ -1,0 +1,137 @@
+name: "تست ربات روبیکا و دریافت شناسه چت"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  rubika-chat-id-test:
+    name: "اتصال به API روبیکا و دریافت chat_id"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: "🐍 مرحله ۱: آماده‌سازی پایتون"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "📦 مرحله ۲: نصب کتابخانه requests"
+        run: |
+          pip install --quiet requests
+
+      - name: "🤖 مرحله ۳: تست اتصال به روبیکا و انتظار برای Start شما"
+        env:
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u - << 'PYTHON_EOF'
+          import os
+          import sys
+          import time
+          import requests
+
+          TOKEN = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
+          if not TOKEN:
+              print("❌ خطا: سکرت RUBIKA_BOT_TOKEN پیدا نشد یا خالی است!")
+              print("👉 لطفاً در بخش Settings > Secrets > Actions سکرت RUBIKA_BOT_TOKEN را بسازید.")
+              sys.exit(1)
+
+          BASE_URL = f"https://botapi.rubika.ir/v3/{TOKEN}"
+
+          def rubika_post(method: str, payload: dict | None = None) -> dict:
+              url = f"{BASE_URL}/{method}"
+              resp = requests.post(url, json=(payload or {}), timeout=20)
+              resp.raise_for_status()
+              body = resp.json()
+              if isinstance(body, dict) and body.get("status") not in (None, "OK", "ok"):
+                  raise RuntimeError(f"پاسخ خطای روبیکا در {method}: {body}")
+              if isinstance(body, dict) and isinstance(body.get("data"), dict):
+                  return body["data"]
+              return body if isinstance(body, dict) else {}
+
+          print("============================================================")
+          print("🔌 در حال تست اتصال سرور گیت‌هاب به API رسمی روبیکا (getMe)...")
+          try:
+              me = rubika_post("getMe")
+              bot_info = me.get("bot", me)
+              bot_name = bot_info.get("bot_title") or bot_info.get("title") or "نامشخص"
+              bot_user = bot_info.get("username") or "نامشخص"
+              print(f"✅ اتصال به روبیکا برقرار است! ربات شناسایی شد: {bot_name} (@{bot_user})")
+          except Exception as e:
+              print(f"❌ اتصال به روبیکا یا بررسی توکن ناموفق بود:\n{e}")
+              sys.exit(1)
+
+          print("============================================================")
+          print("⏳ حالا وارد روبیکا شوید، ربات را باز کنید و Start بزنید (یا یک پیام بفرستید).")
+          print("🕒 ربات تا ۵ دقیقه منتظر پیام شما می‌ماند...")
+
+          start_epoch = int(time.time())
+          offset_id = None
+          first_poll = True
+          deadline = time.time() + 300  # ۵ دقیقه فرصت
+
+          while time.time() < deadline:
+              try:
+                  req_payload = {"limit": 50}
+                  if offset_id:
+                      req_payload["offset_id"] = offset_id
+
+                  res = rubika_post("getUpdates", req_payload)
+                  updates = res.get("updates") or []
+                  next_offset = res.get("next_offset_id")
+                  if next_offset:
+                      offset_id = str(next_offset)
+
+                  for upd in updates:
+                      chat_id = upd.get("chat_id")
+                      if not chat_id:
+                          continue
+
+                      new_msg = upd.get("new_message") or {}
+                      msg_text = new_msg.get("text") or "(بدون متن)"
+                      sender_id = new_msg.get("sender_id") or "نامشخص"
+                      raw_time = new_msg.get("time")
+
+                      # در اولین درخواست، پیام‌های خیلی قدیمی (بیش از ۳ دقیقه قبل) را نادیده می‌گیریم
+                      if first_poll and raw_time is not None:
+                          try:
+                              msg_ts = int(raw_time)
+                              if msg_ts > 10**12:
+                                  msg_ts //= 1000
+                              if msg_ts < (start_epoch - 180):
+                                  continue
+                          except Exception:
+                              pass
+
+                      print("============================================================")
+                      print("🎉 پیام / Start شما دریافت شد!")
+                      print(f"🆔 شناسه چت شما (chat_id): {chat_id}")
+                      print(f"👤 شناسه فرستنده (sender_id): {sender_id}")
+                      print(f"💬 متن دریافتی: {msg_text}")
+                      print("============================================================")
+
+                      # ارسال شناسه چت به خودتان داخل روبیکا با متد رسمی sendMessage
+                      try:
+                          rubika_post("sendMessage", {
+                              "chat_id": chat_id,
+                              "text": (
+                                  "✅ اتصال گیت‌هاب اکشنز به ربات روبیکا با موفقیت انجام شد!\n\n"
+                                  f"🆔 شناسه چت شما (chat_id):\n{chat_id}"
+                              ),
+                          })
+                          print("📩 شناسه چت به پی‌وی ربات شما در روبیکا هم ارسال شد!")
+                      except Exception as send_err:
+                          print(f"⚠️ شناسه چت پیدا شد ولی ارسال پیام برگشتی خطا داد: {send_err}")
+
+                      print("✅ عملیات تست تمام شد. خروج با تیک سبز!")
+                      sys.exit(0)
+
+                  first_poll = False
+              except Exception as poll_err:
+                  print(f"⚠️ خطای موقت هنگام بررسی پیام‌ها: {poll_err}")
+
+              time.sleep(3)
+
+          print("⌛ زمان ۵ دقیقه به پایان رسید و پیامی/Start جدیدی دریافت نشد.")
+          sys.exit(1)
+          PYTHON_EOF
