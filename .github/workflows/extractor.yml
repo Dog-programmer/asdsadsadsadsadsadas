@@ -1,0 +1,117 @@
+name: Auto Download Extract Repack and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_url:
+        description: 'آدرس مستقیم فایل دانلودی'
+        required: true
+        default: 'https://github.com/MHSanaei/3x-ui/releases/download/v3.12.0/x-ui-linux-amd64.tar.gz'
+
+permissions:
+  contents: write
+
+jobs:
+  process-archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300 # ۵ ساعت سقف زمان اجرا
+
+    steps:
+      - name: دریافت اطلاعات مخزن
+        uses: actions/checkout@v4
+
+      - name: دانلود، استخراج ۱۰۰٪ و بسته‌بندی فایل
+        shell: python
+        env:
+          FILE_URL: ${{ github.event.inputs.file_url }}
+        run: |
+          import os
+          import time
+          import shutil
+          import urllib.request
+          from pathlib import Path
+
+          # ثبت زمان شروع
+          start_time = time.time()
+          file_url = os.environ['FILE_URL'].strip()
+
+          # ۱. ساخت پوشه 1234
+          work_dir = Path("1234")
+          work_dir.mkdir(parents=True, exist_ok=True)
+
+          # تشخیص نام فایل
+          filename = file_url.split("/")[-1].split("?")[0]
+          if not filename:
+              filename = "archive_file.tar.gz"
+
+          download_path = work_dir / filename
+          print(f"📥 در حال دانلود فایل از: {file_url}")
+
+          # دانلود فایل به همراه هدر برای جلوگیری از خطای ۴۰۳
+          req = urllib.request.Request(
+              file_url, 
+              headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)'}
+          )
+          with urllib.request.urlopen(req) as resp, open(download_path, 'wb') as f:
+              shutil.copyfileobj(resp, f)
+
+          download_size_mb = download_path.stat().st_size / (1024 * 1024)
+
+          # ۲. باز کردن و استخراج ۱۰۰٪ فایل
+          extract_dir = work_dir / "extracted"
+          extract_dir.mkdir(parents=True, exist_ok=True)
+
+          print("📂 در حال استخراج ۱۰۰٪ تمامی محتویات...")
+          shutil.unpack_archive(str(download_path), str(extract_dir))
+
+          total_files = sum(1 for p in extract_dir.rglob('*') if p.is_file())
+
+          # ۳. تبدیل به فرمت ZIP
+          clean_stem = filename.replace('.tar.gz', '').replace('.tar.xz', '').replace('.zip', '')
+          zip_output_base = work_dir / f"{clean_stem}_converted"
+
+          print("🗜️ در حال فشرده‌سازی محتویات به فرمت ZIP...")
+          zip_path = shutil.make_archive(str(zip_output_base), 'zip', str(extract_dir))
+          zip_size_mb = Path(zip_path).stat().st_size / (1024 * 1024)
+
+          # ۴. محاسبه دقیق مدت زمان پردازش
+          elapsed = int(time.time() - start_time)
+          hours, rem = divmod(elapsed, 3600)
+          minutes, seconds = divmod(rem, 60)
+          duration_persian = f"{hours} ساعت و {minutes} دقیقه و {seconds} ثانیه"
+
+          # ۵. تولید متن ریلیز به زبان فارسی
+          release_body = f"""## 📦 گزارش عملیات استخراج و بازسازی خودکار
+
+          این عملیات توسط موتور گیت‌هاب اکشنز به صورت کاملاً خودکار پردازش شد.
+
+          ### 📊 جزئیات فرآیند:
+          - **نام فایل ورودی:** `{filename}`
+          - **حجم فایل دانلود شده:** `{download_size_mb:.2f} مگابایت`
+          - **تعداد فایل‌های باز شده (استخراج ۱۰۰٪):** `{total_files} فایل`
+          - **حجم فایل نهایی (ZIP):** `{zip_size_mb:.2f} مگابایت`
+          - **⏱️ مدت زمان صرف‌شده برای پردازش:** `{duration_persian}`
+          - **لینک دانلود منبع اصلی:** [مشاهده و دانلود]({file_url})
+
+          ---
+          *تمامی فایل‌ها به درستی استخراج و در یک فایل فشرده ZIP قرار داده شدند.*
+          """
+
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(release_body)
+
+          # ارسال متغیرها به محیط گیت‌هاب برای گام بعدی
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write(f"ZIP_FILE_PATH={zip_path}\n")
+              f.write(f"CLEAN_NAME={clean_stem}\n")
+
+          print("✅ عملیات پایتون با موفقیت کامل شد.")
+
+      - name: انتشار در بخش Releases گیت‌هاب
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="release-$(date +'%Y%m%d-%H%M%S')"
+          gh release create "$TAG_NAME" "$ZIP_FILE_PATH" \
+            --title "ریلیز خودکار: $CLEAN_NAME" \
+            --notes-file release_notes.md
