@@ -31,7 +31,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: "Install Dependencies"
+      - name: "Install Dependencies and Chromium"
         run: |
           pip install --quiet playwright requests pillow tzdata
           playwright install --with-deps chromium
@@ -49,7 +49,6 @@ jobs:
           import re
           import time
           from io import BytesIO
-          from urllib.parse import urlparse
           from datetime import datetime
           from zoneinfo import ZoneInfo
           import requests
@@ -70,63 +69,64 @@ jobs:
               now = datetime.now(TEHRAN_TZ)
               return now.strftime("%Y/%m/%d - %H:%M:%S")
 
-          def rubika_api_request(method: str, payload: dict, max_retries: int = 3) -> dict:
-              if not RUBIKA_TOKEN or not RUBIKA_CHAT_ID:
-                  raise ValueError("Rubika Secrets (Token or Chat ID) are missing.")
-              url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
-              for attempt in range(1, max_retries + 1):
-                  try:
-                      res = requests.post(url, json=payload, timeout=25)
-                      res.raise_for_status()
-                      data = res.json()
-                      if isinstance(data, dict) and data.get("status") not in (None, "OK", "ok"):
-                          raise RuntimeError(f"Rubika API Error: {data}")
-                      return data.get("data", data) if isinstance(data, dict) else {}
-                  except Exception as e:
-                      if attempt == max_retries:
-                          print(f"[!] Rubika request failed for {method}: {e}")
-                          return {}
-                      time.sleep(1.5 * attempt)
-              return {}
+          class RubikaBotClient:
+              """Official Rubika Bot API v3 Client (rubika.ir/botapi)"""
+              def __init__(self, token: str, chat_id: str):
+                  if not token or not chat_id:
+                      raise ValueError("RUBIKA_BOT_TOKEN or RUBIKA_CHAT_ID is missing.")
+                  if chat_id.startswith("b0"):
+                      raise ValueError(
+                          f"Invalid Chat ID '{chat_id}'. IDs starting with 'b0' belong to bots. "
+                          f"Destination must be a User (u0...), Channel (c0...), or Group (g0...)."
+                      )
+                  self.base_url = f"https://botapi.rubika.ir/v3/{token}"
+                  self.chat_id = chat_id
 
-          def rubika_send_text(text: str):
-              rubika_api_request("sendMessage", {
-                  "chat_id": RUBIKA_CHAT_ID,
-                  "text": text[:3900]
-              })
-              time.sleep(0.3)
+              def send_message(self, text: str) -> dict:
+                  url = f"{self.base_url}/sendMessage"
+                  payload = {
+                      "chat_id": self.chat_id,
+                      "text": text[:3900]
+                  }
+                  res = requests.post(url, json=payload, timeout=25)
+                  res.raise_for_status()
+                  data = res.json()
+                  if data.get("status") not in (None, "OK", "ok"):
+                      raise RuntimeError(f"sendMessage error: {data}")
+                  time.sleep(0.4)
+                  return data
 
-          def rubika_upload_and_send_image(jpg_bytes: bytes, caption: str):
-              req = rubika_api_request("requestSendFile", {"type": "Image"})
-              upload_url = req.get("upload_url")
-              if not upload_url:
-                  print("[!] Failed to obtain upload_url from Rubika.")
-                  return
+              def upload_and_send_file(self, jpg_bytes: bytes, caption: str) -> dict:
+                  # 1. requestSendFile
+                  req_url = f"{self.base_url}/requestSendFile"
+                  req_res = requests.post(req_url, json={"type": "Image"}, timeout=25)
+                  req_res.raise_for_status()
+                  req_data = req_res.json()
+                  
+                  upload_url = req_data.get("data", {}).get("upload_url")
+                  if not upload_url:
+                      raise RuntimeError(f"Could not retrieve upload_url: {req_data}")
 
-              file_id = None
-              for attempt in range(1, 4):
-                  try:
-                      files = {"file": ("screenshot.jpg", jpg_bytes, "image/jpeg")}
-                      up_res = requests.post(upload_url, files=files, timeout=40)
-                      up_res.raise_for_status()
-                      up_json = up_res.json()
-                      file_id = (up_json.get("data") or up_json).get("file_id")
-                      if file_id:
-                          break
-                  except Exception as ex:
-                      print(f"[!] Upload retry {attempt}: {ex}")
-                      time.sleep(1.5)
+                  # 2. Upload to storage endpoint
+                  files = {"file": ("backup.jpg", jpg_bytes, "image/jpeg")}
+                  up_res = requests.post(upload_url, files=files, timeout=50)
+                  up_res.raise_for_status()
+                  up_data = up_res.json()
+                  file_id = (up_data.get("data") or up_data).get("file_id")
+                  if not file_id:
+                      raise RuntimeError(f"Could not retrieve file_id: {up_data}")
 
-              if not file_id:
-                  print("[!] Image upload to Rubika failed.")
-                  return
-
-              rubika_api_request("sendFile", {
-                  "chat_id": RUBIKA_CHAT_ID,
-                  "file_id": str(file_id),
-                  "text": caption[:1000]
-              })
-              time.sleep(0.5)
+                  # 3. sendFile to recipient chat
+                  send_url = f"{self.base_url}/sendFile"
+                  payload = {
+                      "chat_id": self.chat_id,
+                      "file_id": str(file_id),
+                      "text": caption[:1000]
+                  }
+                  send_res = requests.post(send_url, json=payload, timeout=25)
+                  send_res.raise_for_status()
+                  time.sleep(0.5)
+                  return send_res.json()
 
           def parse_command(cmd: str) -> tuple[bool, list[str]]:
               if re.search(r"توقف|stop", cmd, re.IGNORECASE):
@@ -150,8 +150,12 @@ jobs:
               return False, urls[:MAX_URLS]
 
           def capture_url_screenshot(page, url: str) -> bytes:
-              page.goto(url, wait_until="networkidle", timeout=45000)
-              time.sleep(2.5)
+              try:
+                  page.goto(url, wait_until="domcontentloaded", timeout=45000)
+              except Exception:
+                  page.goto(url, wait_until="load", timeout=30000)
+                  
+              time.sleep(3.5)
 
               try:
                   page.add_style_tag(content="""
@@ -170,31 +174,37 @@ jobs:
               return out.getvalue()
 
           def main():
+              try:
+                  bot = RubikaBotClient(RUBIKA_TOKEN, RUBIKA_CHAT_ID)
+              except Exception as e:
+                  print(f"⛔ Setup error: {e}")
+                  sys.exit(1)
+
               is_stop, targets = parse_command(RAW_COMMAND)
 
               if is_stop:
-                  print("[*] Stop command received. Terminating execution.")
-                  rubika_send_text(
+                  print("[*] Stop command detected. Exiting.")
+                  bot.send_message(
                       f"🛑 **دستور توقف دریافت شد**\n"
-                      f"عملیات موتور نسخه {VERSION} با موفقیت متوقف شد.\n"
+                      f"عملیات موتور نسخه {VERSION} با موفقیت متوقف گردید.\n"
                       f"📅 زمان تهران: {get_tehran_time_str()}"
                   )
                   sys.exit(0)
 
               if not targets:
                   print("[!] No valid URLs provided.")
-                  rubika_send_text(
+                  bot.send_message(
                       f"⚠️ **خطا در دریافت دستور**\n"
-                      f"هیچ آدرس معتبری یافت نشد. لطفاً دستور را با فرمت زیر وارد کنید:\n"
+                      f"هیچ آدرس معتبری شناسایی نشد. لطفاً دستور را با فرمت زیر ارسال کنید:\n"
                       f"`بک-آپ-(https://example.com,https://test.com)`"
                   )
                   sys.exit(1)
 
               print(f"[*] Validated {len(targets)} target URLs (Max limit: {MAX_URLS}).")
               targets_list_text = "\n".join([f"  • {u}" for u in targets])
-              rubika_send_text(
+              bot.send_message(
                   f"🚀 **شروع عملیات هوشمند نسخه {VERSION}**\n"
-                  f"📋 تعداد اهداف: {len(targets)} آدرس (حداکثر مجاز: ۵)\n"
+                  f"📋 تعداد اهداف: {len(targets)} آدرس (حداکثر ۵ سایت)\n"
                   f"{targets_list_text}\n"
                   f"⏰ زمان شروع تهران: {get_tehran_time_str()}\n\n"
                   f"🔄 *دور اول اسکرین‌شات‌ها در حال دریافت و ارسال است...*"
@@ -224,16 +234,16 @@ jobs:
                               f"🌐 منبع: {target}\n"
                               f"⏰ زمان ثبت: {get_tehran_time_str()}"
                           )
-                          rubika_upload_and_send_image(jpg_bytes, caption)
+                          bot.upload_and_send_file(jpg_bytes, caption)
                           print(f"[+] Round 1 sent successfully: {target}")
                       except Exception as err:
-                          print(f"[!] Error processing {target} in Round 1: {err}")
-                          rubika_send_text(f"⚠️ خطا در دریافت تصویر لینک {idx}:\n`{target}`\nپیام: {err}")
+                          print(f"[!] Error in Round 1 for {target}: {err}")
+                          bot.send_message(f"⚠️ خطا در دریافت تصویر لینک {idx}:\n`{target}`\nپیام: {err}")
 
                   # ---------------------------------------------
                   # DELAY: Exactly 20 Seconds (Tehran Time Sync)
                   # ---------------------------------------------
-                  print("[*] Round 1 finished. Waiting 20 seconds before Round 2...")
+                  print("[*] Round 1 complete. Waiting 20 seconds before Round 2...")
                   time.sleep(20)
 
                   # ---------------------------------------------
@@ -249,15 +259,15 @@ jobs:
                               f"🌐 منبع: {target}\n"
                               f"⏰ زمان ثبت: {get_tehran_time_str()}"
                           )
-                          rubika_upload_and_send_image(jpg_bytes, caption)
+                          bot.upload_and_send_file(jpg_bytes, caption)
                           print(f"[+] Round 2 sent successfully: {target}")
                       except Exception as err:
-                          print(f"[!] Error processing {target} in Round 2: {err}")
-                          rubika_send_text(f"⚠️ خطا در دور دوم لینک {idx}:\n`{target}`\nپیام: {err}")
+                          print(f"[!] Error in Round 2 for {target}: {err}")
+                          bot.send_message(f"⚠️ خطا در دور دوم لینک {idx}:\n`{target}`\nپیام: {err}")
 
                   browser.close()
 
-              rubika_send_text(
+              bot.send_message(
                   f"✅ **عملیات نسخه {VERSION} با موفقیت به پایان رسید.**\n"
                   f"✨ هر دو دور ثبت و ارسال تصویر با فاصله زمانی ۲۰ ثانیه تکمیل شدند.\n"
                   f"📅 اتمام در ساعت: {get_tehran_time_str()}"
