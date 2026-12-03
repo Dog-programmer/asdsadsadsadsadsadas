@@ -1,0 +1,278 @@
+name: "Smart Backup Engine v1.0"
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: 'Command Format: بک-آپ-(url1,url2) [Max 5 URLs] or "توقف"'
+        required: true
+        type: string
+        default: 'بک-آپ-(https://radar.cloudflare.com/adoption-and-usage/ir?dateRange=1d,https://www.iranintl.com/finance)'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rubika-engine-v1
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: "Engine Runner v1.0"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: "Checkout Repository"
+        uses: actions/checkout@v4
+
+      - name: "Setup Python 3.12"
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: "Install Dependencies"
+        run: |
+          pip install --quiet playwright requests pillow tzdata
+          playwright install --with-deps chromium
+
+      - name: "Run Backup Engine"
+        env:
+          USER_COMMAND: ${{ github.event.inputs.command }}
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          RUBIKA_CHAT_ID: ${{ secrets.RUBIKA_CHAT_ID }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u - << 'EOF'
+          import os
+          import sys
+          import re
+          import time
+          from io import BytesIO
+          from urllib.parse import urlparse
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          import requests
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+
+          VERSION = "1.0"
+          TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+          MAX_URLS = 5
+          VIEWPORT_WIDTH = 1366
+          VIEWPORT_HEIGHT = 900
+
+          RUBIKA_TOKEN = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
+          RUBIKA_CHAT_ID = os.environ.get("RUBIKA_CHAT_ID", "").strip()
+          RAW_COMMAND = os.environ.get("USER_COMMAND", "").strip()
+
+          def get_tehran_time_str() -> str:
+              now = datetime.now(TEHRAN_TZ)
+              return now.strftime("%Y/%m/%d - %H:%M:%S")
+
+          def rubika_api_request(method: str, payload: dict, max_retries: int = 3) -> dict:
+              if not RUBIKA_TOKEN or not RUBIKA_CHAT_ID:
+                  raise ValueError("Rubika Secrets (Token or Chat ID) are missing.")
+              url = f"https://botapi.rubika.ir/v3/{RUBIKA_TOKEN}/{method}"
+              for attempt in range(1, max_retries + 1):
+                  try:
+                      res = requests.post(url, json=payload, timeout=25)
+                      res.raise_for_status()
+                      data = res.json()
+                      if isinstance(data, dict) and data.get("status") not in (None, "OK", "ok"):
+                          raise RuntimeError(f"Rubika API Error: {data}")
+                      return data.get("data", data) if isinstance(data, dict) else {}
+                  except Exception as e:
+                      if attempt == max_retries:
+                          print(f"[!] Rubika request failed for {method}: {e}")
+                          return {}
+                      time.sleep(1.5 * attempt)
+              return {}
+
+          def rubika_send_text(text: str):
+              rubika_api_request("sendMessage", {
+                  "chat_id": RUBIKA_CHAT_ID,
+                  "text": text[:3900]
+              })
+              time.sleep(0.3)
+
+          def rubika_upload_and_send_image(jpg_bytes: bytes, caption: str):
+              # Step 1: Request upload URL according to Rubika API v3 Docs
+              req = rubika_api_request("requestSendFile", {"type": "Image"})
+              upload_url = req.get("upload_url")
+              if not upload_url:
+                  print("[!] Failed to obtain upload_url from Rubika.")
+                  return
+
+              # Step 2: Upload file data
+              file_id = None
+              for attempt in range(1, 4):
+                  try:
+                      files = {"file": ("screenshot.jpg", jpg_bytes, "image/jpeg")}
+                      up_res = requests.post(upload_url, files=files, timeout=40)
+                      up_res.raise_for_status()
+                      up_json = up_res.json()
+                      file_id = (up_json.get("data") or up_json).get("file_id")
+                      if file_id:
+                          break
+                  except Exception as ex:
+                      print(f"[!] Upload retry {attempt}: {ex}")
+                      time.sleep(1.5)
+
+              if not file_id:
+                  print("[!] Image upload to Rubika failed.")
+                  return
+
+              # Step 3: Send file to destination chat
+              rubika_api_request("sendFile", {
+                  "chat_id": RUBIKA_CHAT_ID,
+                  "file_id": str(file_id),
+                  "text": caption[:1000]
+              })
+              time.sleep(0.5)
+
+          def parse_command(cmd: str) -> tuple[bool, list[str]]:
+              # Check for Stop command
+              if re.search(r"توقف|stop", cmd, re.IGNORECASE):
+                  return True, []
+
+              # Extract content inside parentheses: بک-آپ-(link1,link2)
+              match = re.search(r"بک[\s\-_]*آپ[\s\-_]*\((.*?)\)", cmd)
+              raw_targets = match.group(1) if match else cmd
+
+              # Split by comma or newline
+              items = re.split(r"[,،\n\r]+", raw_targets)
+              urls = []
+              for it in items:
+                  clean = it.strip().strip("\"'<>")
+                  # Remove any legacy recursive markers like (کل)
+                  clean = re.sub(r"\(کل\)|کل", "", clean).strip()
+                  if not clean:
+                      continue
+                  if not clean.startswith(("http://", "https://")):
+                      clean = "https://" + clean
+                  if clean not in urls:
+                      urls.append(clean)
+
+              return False, urls[:MAX_URLS]
+
+          def capture_url_screenshot(page, url: str) -> bytes:
+              page.goto(url, wait_until="networkidle", timeout=45000)
+              time.sleep(2.5)
+
+              # Hide sticky banners / accept popups if present
+              try:
+                  page.add_style_tag(content="""
+                      [class*="cookie-banner" i], [class*="consent" i], #onetrust-banner-sdk {
+                          display: none !important;
+                      }
+                  """)
+              except Exception:
+                  pass
+
+              png_data = page.screenshot(full_page=True, type="png")
+              img = Image.open(BytesIO(png_data)).convert("RGB")
+
+              # Encode high quality JPEG within Rubika size limits
+              out = BytesIO()
+              img.save(out, format="JPEG", quality=85, optimize=True)
+              return out.getvalue()
+
+          def main():
+              is_stop, targets = parse_command(RAW_COMMAND)
+
+              if is_stop:
+                  print("[*] Stop command received. Terminating execution.")
+                  rubika_send_text(
+                      f"🛑 **دستور توقف دریافت شد**\n"
+                      f"عملیات موتور نسخه {VERSION} با موفقیت متوقف شد.\n"
+                      f"📅 زمان تهران: {get_tehran_time_str()}"
+                  )
+                  sys.exit(0)
+
+              if not targets:
+                  print("[!] No valid URLs provided.")
+                  rubika_send_text(
+                      f"⚠️ **خطا در دریافت دستور**\n"
+                      f"هیچ آدرس معتبری یافت نشد. لطفاً دستور را با فرمت زیر وارد کنید:\n"
+                      f"`بک-آپ-(https://example.com,https://test.com)`"
+                  )
+                  sys.exit(1)
+
+              print(f"[*] Validated {len(targets)} target URLs (Max limit: {MAX_URLS}).")
+              targets_list_text = "\n".join([f"  • {u}" for u in targets])
+              rubika_send_text(
+                  f"🚀 **شروع عملیات هوشمند نسخه {VERSION}**\n"
+                  f"📋 تعداد اهداف: {len(targets)} آدرس (حداکثر مجاز: ۵)\n"
+                  f"{targets_list_list := targets_list_text}\n"
+                  f"⏰ زمان شروع تهران: {get_tehran_time_str()}\n\n"
+                  f"🔄 *دور اول اسکرین‌شات‌ها در حال دریافت و ارسال است...*"
+              )
+
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(
+                      headless=True,
+                      args=["--no-sandbox", "--disable-dev-shm-usage"]
+                  )
+                  context = browser.new_context(
+                      viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+                      user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                  )
+                  page = context.new_page()
+
+                  # ---------------------------------------------
+                  # ROUND 1: Capture and upload immediately
+                  # ---------------------------------------------
+                  print("[*] Starting Round 1 capture...")
+                  for idx, target in enumerate(targets, 1):
+                      try:
+                          jpg_bytes = capture_url_screenshot(page, target)
+                          caption = (
+                              f"📸 **بک‌آپ تصویر (دور اول)**\n"
+                              f"🔢 لینک {idx} از {len(targets)}\n"
+                              f"🌐 منبع: {target}\n"
+                              f"⏰ زمان ثبت: {get_tehran_time_str()}"
+                          )
+                          rubika_upload_and_send_image(jpg_bytes, caption)
+                          print(f"[+] Round 1 sent successfully: {target}")
+                      except Exception as err:
+                          print(f"[!] Error processing {target} in Round 1: {err}")
+                          rubika_send_text(f"⚠️ خطا در دریافت تصویر لینک {idx}:\n`{target}`\nپیام: {err}")
+
+                  # ---------------------------------------------
+                  # DELAY: Exactly 20 Seconds (Tehran Time Sync)
+                  # ---------------------------------------------
+                  print("[*] Round 1 finished. Waiting 20 seconds before Round 2...")
+                  time.sleep(20)
+
+                  # ---------------------------------------------
+                  # ROUND 2: Re-capture from cached URL list
+                  # ---------------------------------------------
+                  print("[*] Starting Round 2 capture from memory cache...")
+                  for idx, target in enumerate(targets, 1):
+                      try:
+                          jpg_bytes = capture_url_screenshot(page, target)
+                          caption = (
+                              f"📸 **بک‌آپ مجدد تصویر (دور دوم - کش حافظه)**\n"
+                              f"🔢 لینک {idx} از {len(targets)}\n"
+                              f"🌐 منبع: {target}\n"
+                              f"⏰ زمان ثبت: {get_tehran_time_str()}"
+                          )
+                          rubika_upload_and_send_image(jpg_bytes, caption)
+                          print(f"[+] Round 2 sent successfully: {target}")
+                      except Exception as err:
+                          print(f"[!] Error processing {target} in Round 2: {err}")
+                          rubika_send_text(f"⚠️ خطا در دور دوم لینک {idx}:\n`{target}`\nپیام: {err}")
+
+                  browser.close()
+
+              rubika_send_text(
+                  f"✅ **عملیات نسخه {VERSION} با موفقیت به پایان رسید.**\n"
+                  f"✨ هر دو دور ثبت و ارسال تصویر با فاصله زمانی ۲۰ ثانیه تکمیل شدند.\n"
+                  f"📅 اتمام در ساعت: {get_tehran_time_str()}"
+              )
+              print("[*] All tasks finished successfully.")
+
+          if __name__ == "__main__":
+              main()
+          EOF
