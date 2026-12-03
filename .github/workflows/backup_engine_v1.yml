@@ -97,14 +97,12 @@ jobs:
               time.sleep(0.3)
 
           def rubika_upload_and_send_image(jpg_bytes: bytes, caption: str):
-              # Step 1: Request upload URL according to Rubika API v3 Docs
               req = rubika_api_request("requestSendFile", {"type": "Image"})
               upload_url = req.get("upload_url")
               if not upload_url:
                   print("[!] Failed to obtain upload_url from Rubika.")
                   return
 
-              # Step 2: Upload file data
               file_id = None
               for attempt in range(1, 4):
                   try:
@@ -123,7 +121,6 @@ jobs:
                   print("[!] Image upload to Rubika failed.")
                   return
 
-              # Step 3: Send file to destination chat
               rubika_api_request("sendFile", {
                   "chat_id": RUBIKA_CHAT_ID,
                   "file_id": str(file_id),
@@ -132,20 +129,16 @@ jobs:
               time.sleep(0.5)
 
           def parse_command(cmd: str) -> tuple[bool, list[str]]:
-              # Check for Stop command
               if re.search(r"توقف|stop", cmd, re.IGNORECASE):
                   return True, []
 
-              # Extract content inside parentheses: بک-آپ-(link1,link2)
               match = re.search(r"بک[\s\-_]*آپ[\s\-_]*\((.*?)\)", cmd)
               raw_targets = match.group(1) if match else cmd
 
-              # Split by comma or newline
               items = re.split(r"[,،\n\r]+", raw_targets)
               urls = []
               for it in items:
                   clean = it.strip().strip("\"'<>")
-                  # Remove any legacy recursive markers like (کل)
                   clean = re.sub(r"\(کل\)|کل", "", clean).strip()
                   if not clean:
                       continue
@@ -160,7 +153,6 @@ jobs:
               page.goto(url, wait_until="networkidle", timeout=45000)
               time.sleep(2.5)
 
-              # Hide sticky banners / accept popups if present
               try:
                   page.add_style_tag(content="""
                       [class*="cookie-banner" i], [class*="consent" i], #onetrust-banner-sdk {
@@ -173,7 +165,6 @@ jobs:
               png_data = page.screenshot(full_page=True, type="png")
               img = Image.open(BytesIO(png_data)).convert("RGB")
 
-              # Encode high quality JPEG within Rubika size limits
               out = BytesIO()
               img.save(out, format="JPEG", quality=85, optimize=True)
               return out.getvalue()
@@ -204,7 +195,7 @@ jobs:
               rubika_send_text(
                   f"🚀 **شروع عملیات هوشمند نسخه {VERSION}**\n"
                   f"📋 تعداد اهداف: {len(targets)} آدرس (حداکثر مجاز: ۵)\n"
-                  f"{targets_list_list := targets_list_text}\n"
+                  f"{targets_list_text}\n"
                   f"⏰ زمان شروع تهران: {get_tehran_time_str()}\n\n"
                   f"🔄 *دور اول اسکرین‌شات‌ها در حال دریافت و ارسال است...*"
               )
