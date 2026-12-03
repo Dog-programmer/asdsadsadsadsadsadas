@@ -1,0 +1,245 @@
+name: Rubika Remote Downloader & Uploader
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_url:
+        description: 'لینک مستقیم دانلود فایل (Download URL)'
+        required: true
+        type: string
+      part_size_mb:
+        description: 'حجم هر پارت به مگابایت (پیش‌فرض 500 - اگر سرور روبیکا ارور داد روی 45 بگذارید)'
+        required: false
+        default: '500'
+        type: string
+
+jobs:
+  download_and_send:
+    name: Download, Process and Upload to Rubika
+    runs-on: ubuntu-latest
+    timeout-minutes: 300 # حداکثر ۵ ساعت زمان روشن ماندن ورک‌فلو
+
+    steps:
+      # ۱. بررسی امنیتی: فقط کاربری که در ALLOWED_GITHUB_USER مشخص شده اجازه اجرا دارد
+      - name: Verify Security & Authorized User
+        run: |
+          echo "اجرا شده توسط: ${{ github.actor }}"
+          if [ "${{ github.actor }}" != "${{ secrets.ALLOWED_GITHUB_USER }}" ]; then
+            echo "::error::دسترسی غیرمجاز! کاربر ${{ github.actor }} اجازه اجرای این پروژه را ندارد."
+            exit 1
+          fi
+          echo "کاربر مجاز است. ادامه فرایند..."
+
+      # ۲. آزادسازی دیسک (فضای پیش‌فرض گیت‌هاب کم است، این کار بیش از ۳۵ گیگابایت فضا آزاد می‌کند تا فایل تا ۱۰ گیگ بدون مشکل پردازش شود)
+      - name: Free Disk Space for Large Files (Up to 10GB)
+        run: |
+          echo "در حال آزادسازی دیسک برای پشتیبانی از فایل‌های سنگین..."
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      # ۳. نصب ابزار پارت‌بندی و پایتون
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+          python3 -m pip install --upgrade requests
+
+      # ۴. اسکریپت پایتون: دانلود، بررسی فرمت و حجم، پارت‌بندی و ارسال مرحله‌به‌مرحله به روبیکا
+      - name: Run Downloader and Rubika Sender
+        env:
+          FILE_URL: ${{ github.event.inputs.file_url }}
+          PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          RUBIKA_CHAT_ID: ${{ secrets.RUBIKA_CHAT_ID }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          import sys
+          import re
+          import glob
+          import time
+          import urllib.parse
+          import subprocess
+          import requests
+
+          BOT_TOKEN = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
+          CHAT_ID = os.environ.get("RUBIKA_CHAT_ID", "").strip()
+          FILE_URL = os.environ.get("FILE_URL", "").strip()
+          PART_SIZE_MB = int(os.environ.get("PART_SIZE_MB", "500").strip() or 500)
+          PART_SIZE_BYTES = PART_SIZE_MB * 1024 * 1024
+          ONE_GB_BYTES = 1024 * 1024 * 1024
+
+          def send_message(text):
+              """ارسال پیام متنی وضعیت به چت روبیکا"""
+              url = f"https://botapi.rubika.ir/v3/{BOT_TOKEN}/sendMessage"
+              try:
+                  requests.post(url, json={"chat_id": CHAT_ID, "text": text}, timeout=15)
+              except Exception as e:
+                  print(f"Failed to send status text: {e}")
+
+          def upload_file_to_rubika(file_path, caption=""):
+              """آپلود فایل بر روی سرور روبیکا و ارسال به کاربر"""
+              filename = os.path.basename(file_path)
+              file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+              print(f"Starting upload for {filename} ({file_size_mb:.2f} MB)...")
+
+              # ۱. درخواست دریافت upload_url
+              req_url = f"https://botapi.rubika.ir/v3/{BOT_TOKEN}/requestSendFile"
+              res = requests.post(req_url, json={"type": "File"}, timeout=30)
+              res.raise_for_status()
+              res_data = res.json()
+
+              upload_url = res_data.get("data", {}).get("upload_url") if isinstance(res_data.get("data"), dict) else res_data.get("upload_url")
+              if not upload_url:
+                  raise RuntimeError(f"پاسخ روبیکا فاقد upload_url است: {res_data}")
+
+              # ۲. ارسال بایت‌های فایل به آدرس آپلود
+              with open(file_path, "rb") as f:
+                  upload_res = requests.post(upload_url, files={"file": (filename, f)}, timeout=1800)
+              upload_res.raise_for_status()
+              upload_data = upload_res.json()
+
+              file_id = upload_data.get("data", {}).get("file_id") if isinstance(upload_data.get("data"), dict) else upload_data.get("file_id")
+              if not file_id:
+                  raise RuntimeError(f"پس از آپلود file_id دریافت نشد: {upload_data}")
+
+              # ۳. ارسال نهایی فایل به چت مدنظر
+              send_url = f"https://botapi.rubika.ir/v3/{BOT_TOKEN}/sendFile"
+              payload = {
+                  "chat_id": CHAT_ID,
+                  "file_id": file_id,
+                  "text": caption or filename
+              }
+              final_res = requests.post(send_url, json=payload, timeout=30)
+              final_res.raise_for_status()
+              print(f"File {filename} successfully sent to {CHAT_ID}!")
+
+          def upload_with_retry(file_path, caption="", retries=3):
+              for attempt in range(1, retries + 1):
+                  try:
+                      upload_file_to_rubika(file_path, caption)
+                      return
+                  except Exception as e:
+                      print(f"تلاش {attempt} برای آپلود ناموفق بود: {e}")
+                      if attempt == retries:
+                          raise
+                      time.sleep(5)
+
+          try:
+              if not BOT_TOKEN or not CHAT_ID or not FILE_URL:
+                  raise ValueError("سکرت‌های بات روبیکا یا لینک دانلود خالی است!")
+
+              send_message(f"🚀 درخواست دانلود دریافت شد.\n🔗 لینک: {FILE_URL}\n⏳ در حال دریافت اطلاعات فایل...")
+
+              # شروع دانلود با قابلیت استریم برای پشتیبانی از حجم‌های تا ۱۰ گیگابایت
+              with requests.get(FILE_URL, stream=True, allow_redirects=True, timeout=120) as r:
+                  r.raise_for_status()
+
+                  # تشخیص خودکار نام فایل از طریق هدر یا انتهای آدرس
+                  filename = None
+                  cd = r.headers.get("content-disposition", "")
+                  if cd:
+                      matches = re.findall(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';]+)["\']?', cd, re.IGNORECASE)
+                      if matches:
+                          filename = urllib.parse.unquote(matches[0])
+                  if not filename:
+                      parsed = urllib.parse.urlparse(r.url)
+                      filename = os.path.basename(parsed.path)
+                  if not filename:
+                      filename = "downloaded_file.bin"
+
+                  # پاکسازی کاراکترهای غیرمجاز در نام فایل
+                  filename = re.sub(r'[\\/*?:"<>|]', '_', filename)
+                  total_size = int(r.headers.get("content-length", 0))
+
+                  print(f"Target Filename: {filename}")
+                  print(f"Total Size: {total_size / (1024*1024):.2f} MB")
+                  send_message(f"📥 دانلود آغاز شد:\n📁 فایل: {filename}\n📊 حجم تخمینی: {total_size / (1024*1024):.2f} MB")
+
+                  downloaded = 0
+                  last_log = 0
+                  with open(filename, "wb") as f:
+                      for chunk in r.iter_content(chunk_size=8 * 1024 * 1024): # چانک‌های ۸ مگابایتی
+                          if chunk:
+                              f.write(chunk)
+                              downloaded += len(chunk)
+                              if downloaded - last_log >= 150 * 1024 * 1024:
+                                  pct = f"{(downloaded / total_size * 100):.1f}%" if total_size > 0 else "..."
+                                  print(f"Downloaded: {downloaded / (1024*1024):.1f} MB ({pct})")
+                                  last_log = downloaded
+
+              actual_size = os.path.getsize(filename)
+              actual_size_mb = actual_size / (1024 * 1024)
+              is_zip = filename.lower().endswith(".zip")
+
+              send_message(f"✅ دانلود کامل شد.\n📁 {filename}\n📊 حجم: {actual_size_mb:.2f} MB\n⚙️ در حال تصمیم‌گیری برای پارت‌بندی یا ارسال مستقیم...")
+
+              # بررسی شروط تعیین‌شده توسط شما:
+              # ۱. اگر فایل زیپ باشد و حجم آن کمتر از ۱ گیگابایت باشد -> بدون تغییر ارسال شود.
+              # ۲. اگر زیپ نباشد ولی حجم آن زیر سقف پارت باشد -> به همان شکل ارسال شود.
+              # ۳. اگر بالای حجم مجاز باشد (تا ۱۰ گیگ) -> به پارت‌های تعیین‌شده تقسیم شود.
+              should_split = False
+              if is_zip:
+                  if actual_size > ONE_GB_BYTES or actual_size > PART_SIZE_BYTES:
+                      should_split = True
+              else:
+                  if actual_size > PART_SIZE_BYTES:
+                      should_split = True
+
+              if not should_split:
+                  # ارسال یکجا و مستقیم
+                  send_message(f"📤 فایل بدون نیاز به پارت‌بندی در حال ارسال است ({actual_size_mb:.2f} MB)...")
+                  upload_with_retry(filename, caption=f"📁 {filename}\n📊 حجم: {actual_size_mb:.2f} MB")
+                  os.remove(filename)
+                  send_message(f"🎉 فایل {filename} با موفقیت در چت شما ارسال شد!")
+              else:
+                  # پارت‌بندی با نرم‌افزار 7z بدون فشرده‌سازی مضاعف (mx=0 برای حداکثر سرعت)
+                  send_message(f"✂️ حجم فایل بالاست ({actual_size_mb:.2f} MB). در حال ایجاد پارت‌های {PART_SIZE_MB} مگابایتی سازگار با WinRAR...")
+                  archive_base = f"{filename}.7z"
+                  cmd = ["7z", "a", f"-v{PART_SIZE_MB}m", "-mx=0", archive_base, filename]
+                  subprocess.run(cmd, check=True)
+
+                  # حذف فایل اصلی دانلودی برای اینکه فضای دیسک خالی شود
+                  os.remove(filename)
+
+                  # جمع‌آوری تمام پارت‌های تولید شده (.001, .002, ...)
+                  parts = sorted(glob.glob(f"{archive_base}.*"))
+                  if not parts and os.path.exists(archive_base):
+                      parts = [archive_base]
+
+                  total_parts = len(parts)
+                  send_message(f"📦 پارت‌بندی پایان یافت. تعداد پارت‌ها: {total_parts}\n⏳ در حال شروع ارسال پارت‌ها به روبیکا...")
+
+                  for idx, part_path in enumerate(parts, 1):
+                      part_name = os.path.basename(part_path)
+                      part_mb = os.path.getsize(part_path) / (1024 * 1024)
+                      caption = f"📦 پارت {idx} از {total_parts}\n📁 نام: {part_name}\n📊 حجم: {part_mb:.1f} MB"
+
+                      send_message(f"⏳ در حال آپلود پارت {idx} از {total_parts}...")
+                      upload_with_retry(part_path, caption=caption)
+
+                      # حذف پارت ارسال‌شده برای اشغال نشدن حافظه
+                      os.remove(part_path)
+                      time.sleep(2)
+
+                  send_message(
+                      "🎉 تمامی پارت‌ها با موفقیت ارسال شدند!\n\n"
+                      "💡 راهنمای باز کردن فایل در ویندوز:\n"
+                      "۱. همه پارت‌ها را دانلود کرده و در یک پوشه بگذارید.\n"
+                      "۲. روی پارت اول (.001) راست‌کلیک کرده و با نرم‌افزار WinRAR گزینه 'Extract Here' را بزنید.\n"
+                      "۳. فایل اصلی شما به صورت کامل و سالم استخراج می‌شود."
+                  )
+
+          except Exception as err:
+              error_text = f"❌ خطایی رخ داد:\n{str(err)}"
+              print(error_text)
+              try:
+                  send_message(error_text)
+              except:
+                  pass
+              sys.exit(1)
+          EOF
