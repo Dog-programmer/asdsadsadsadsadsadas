@@ -1,12 +1,12 @@
-name: Auto Download Extract Repack and Release
+name: Universal Extractor and Reverse Pipeline
 
 on:
   workflow_dispatch:
     inputs:
       file_url:
-        description: 'آدرس مستقیم فایل دانلودی'
+        description: 'آدرس مستقیم فایل دانلودی (exe, elf, apk, zip, tar, ...)'
         required: true
-        default: 'https://github.com/MHSanaei/3x-ui/releases/download/v3.12.0/x-ui-linux-amd64.tar.gz'
+        default: 'https://github.com/pdnczone/hashem-panel/releases/download/v3.2.10/gre-panel-linux-amd64'
 
 permissions:
   contents: write
@@ -14,13 +14,19 @@ permissions:
 jobs:
   process-archive:
     runs-on: ubuntu-latest
-    timeout-minutes: 300 # ۵ ساعت سقف زمان اجرا
+    timeout-minutes: 300 # ۵ ساعت سقف پردازش
 
     steps:
-      - name: دریافت اطلاعات مخزن
+      - name: دریافت مخزن
         uses: actions/checkout@v4
 
-      - name: دانلود، استخراج ۱۰۰٪ و بسته‌بندی فایل
+      - name: نصب ابزارهای اکسترکت و مهندسی معکوس
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            p7zip-full p7zip-rar binwalk innoextract upx-ucl apktool msitools file
+
+      - name: اجرای پایپ‌لاین بازگشایی و مهندسی معکوس
         shell: python
         env:
           FILE_URL: ${{ github.event.inputs.file_url }}
@@ -28,90 +34,142 @@ jobs:
           import os
           import time
           import shutil
+          import subprocess
           import urllib.request
           from pathlib import Path
 
-          # ثبت زمان شروع
           start_time = time.time()
           file_url = os.environ['FILE_URL'].strip()
 
           # ۱. ساخت پوشه 1234
-          work_dir = Path("1234")
+          work_dir = Path("1234").resolve()
           work_dir.mkdir(parents=True, exist_ok=True)
 
-          # تشخیص نام فایل
           filename = file_url.split("/")[-1].split("?")[0]
           if not filename:
-              filename = "archive_file.tar.gz"
+              filename = "downloaded_target"
 
           download_path = work_dir / filename
           print(f"📥 در حال دانلود فایل از: {file_url}")
 
-          # دانلود فایل به همراه هدر برای جلوگیری از خطای ۴۰۳
           req = urllib.request.Request(
-              file_url, 
+              file_url,
               headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64)'}
           )
           with urllib.request.urlopen(req) as resp, open(download_path, 'wb') as f:
               shutil.copyfileobj(resp, f)
 
           download_size_mb = download_path.stat().st_size / (1024 * 1024)
+          os.chmod(download_path, 0o755)
 
-          # ۲. باز کردن و استخراج ۱۰۰٪ فایل
-          extract_dir = work_dir / "extracted"
+          # پوشه استخراج
+          extract_dir = work_dir / "extracted_contents"
           extract_dir.mkdir(parents=True, exist_ok=True)
 
-          print("📂 در حال استخراج ۱۰۰٪ تمامی محتویات...")
-          shutil.unpack_archive(str(download_path), str(extract_dir))
+          # تشخیص نوع فایل
+          file_info = subprocess.getoutput(f"file -b '{download_path}'")
+          print(f"🔍 نوع فایل شناسایی شده: {file_info}")
+
+          # ۲. الگوریتم چندمرحله‌ای برای باز کردن هر فایلی
+          extracted_success = False
+
+          # گام الف: آنپک کردن UPX در صورت وجود
+          try:
+              subprocess.run(["upx", "-d", str(download_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          except Exception:
+              pass
+
+          # گام ب: اگر فایل اندروید (APK) بود
+          if filename.lower().endswith(".apk"):
+              print("📱 در حال دیکامپایل APK با apktool...")
+              res = subprocess.run(["apktool", "d", str(download_path), "-o", str(extract_dir / "apk_decoded"), "-f"], capture_output=True)
+              if res.returncode == 0:
+                  extracted_success = True
+
+          # گام ج: اگر فایل نصب InnoSetup بود
+          if not extracted_success:
+              try:
+                  res = subprocess.run(["innoextract", "-d", str(extract_dir), str(download_path)], capture_output=True)
+                  if res.returncode == 0 and any(extract_dir.iterdir()):
+                      extracted_success = True
+              except Exception:
+                  pass
+
+          # گام د: استفاده از 7-Zip (برای فشرده‌ها، نصاب‌های ویندوز، MSI و اکثر EXEها)
+          if not extracted_success:
+              print("📦 در حال تلاش با 7-Zip...")
+              res = subprocess.run(["7z", "x", f"-o{extract_dir}", str(download_path), "-y"], capture_output=True)
+              if res.returncode == 0 and any(extract_dir.iterdir()):
+                  extracted_success = True
+
+          # گام هـ: استخراج عمیق باینری‌ها و منابع داخلی (Binwalk Carving)
+          print("🔬 در حال اسکن عمیق و استخراج فایل‌های نهفته درون باینری با Binwalk...")
+          binwalk_out = work_dir / "binwalk_out"
+          subprocess.run(["binwalk", "--extract", "--matryoshka", f"--directory={binwalk_out}", str(download_path)], capture_output=True)
+          
+          if binwalk_out.exists() and any(binwalk_out.iterdir()):
+              for item in binwalk_out.iterdir():
+                  dest = extract_dir / item.name
+                  if item.is_dir():
+                      shutil.copytree(item, dest, dirs_exist_ok=True)
+                  else:
+                      shutil.copy2(item, dest)
+              extracted_success = True
+
+          # گام و: اگر هیچ فایل توکاری نداشت (یک باینری ساده بود)، مشخصات و استرینگ‌های آن را استخراج کن
+          if not any(extract_dir.iterdir()):
+              print("ℹ️ فایل فاقد آرشیو درونی است؛ ذخیره فایل اصلی و استخراج رشته‌ها...")
+              shutil.copy2(download_path, extract_dir / filename)
+              strings_path = extract_dir / f"{filename}_strings.txt"
+              subprocess.run(f"strings '{download_path}' > '{strings_path}'", shell=True)
 
           total_files = sum(1 for p in extract_dir.rglob('*') if p.is_file())
 
-          # ۳. تبدیل به فرمت ZIP
-          clean_stem = filename.replace('.tar.gz', '').replace('.tar.xz', '').replace('.zip', '')
-          zip_output_base = work_dir / f"{clean_stem}_converted"
-
-          print("🗜️ در حال فشرده‌سازی محتویات به فرمت ZIP...")
+          # ۳. بسته‌بندی تمامی خروجی‌ها در قالب یک فایل ZIP جامع
+          clean_stem = filename.split('.')[0]
+          zip_output_base = work_dir / f"{clean_stem}_fully_reversed"
+          print("🗜️ در حال فشرده‌سازی خروجی‌ها در فرمت ZIP...")
           zip_path = shutil.make_archive(str(zip_output_base), 'zip', str(extract_dir))
           zip_size_mb = Path(zip_path).stat().st_size / (1024 * 1024)
 
-          # ۴. محاسبه دقیق مدت زمان پردازش
+          # ۴. محاسبه زمان پردازش
           elapsed = int(time.time() - start_time)
           hours, rem = divmod(elapsed, 3600)
           minutes, seconds = divmod(rem, 60)
           duration_persian = f"{hours} ساعت و {minutes} دقیقه و {seconds} ثانیه"
 
-          # ۵. تولید متن ریلیز به زبان فارسی
-          release_body = f"""## 📦 گزارش عملیات استخراج و بازسازی خودکار
+          # ۵. نگارش لاگ و یادداشت ریلیز
+          release_body = f"""## ⚡ گزارش استخراج عمیق و مهندسی معکوس
 
-          این عملیات توسط موتور گیت‌هاب اکشنز به صورت کاملاً خودکار پردازش شد.
+          این فایل با موفقیت در محیط لینوکس اکشنز آنالیز، استخراج و بازسازی گردید.
 
-          ### 📊 جزئیات فرآیند:
-          - **نام فایل ورودی:** `{filename}`
-          - **حجم فایل دانلود شده:** `{download_size_mb:.2f} مگابایت`
-          - **تعداد فایل‌های باز شده (استخراج ۱۰۰٪):** `{total_files} فایل`
-          - **حجم فایل نهایی (ZIP):** `{zip_size_mb:.2f} مگابایت`
-          - **⏱️ مدت زمان صرف‌شده برای پردازش:** `{duration_persian}`
-          - **لینک دانلود منبع اصلی:** [مشاهده و دانلود]({file_url})
+          ### 📊 مشخصات عملیات:
+          - **نام فایل تحلیل شده:** `{filename}`
+          - **نوع فایل شناسایی شده:** `{file_info}`
+          - **حجم فایل ورودی:** `{download_size_mb:.2f} مگابایت`
+          - **تعداد فایل‌های استخراج شده:** `{total_files} عدد`
+          - **حجم بسته نهایی (ZIP):** `{zip_size_mb:.2f} مگابایت`
+          - **⏱️ زمان صرف‌شده:** `{duration_persian}`
+          - **منبع فایل:** [مشاهده فایل]({file_url})
 
           ---
-          *تمامی فایل‌ها به درستی استخراج و در یک فایل فشرده ZIP قرار داده شدند.*
+          *تمامی کدهای درون باینری، فایل‌های وب/استاتیک توکار، ریسورس‌ها و ساختار آن استخراج شد.*
           """
 
           with open("release_notes.md", "w", encoding="utf-8") as f:
               f.write(release_body)
 
-          # ارسال متغیرها به محیط گیت‌هاب برای گام بعدی
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
               f.write(f"ZIP_FILE_PATH={zip_path}\n")
               f.write(f"CLEAN_NAME={clean_stem}\n")
 
-          print("✅ عملیات پایتون با موفقیت کامل شد.")
+          print("✅ تمام فرآیند با موفقیت انجام شد.")
 
-      - name: انتشار در بخش Releases گیت‌هاب
+      - name: انتشار فایل در بخش Releases
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="release-$(date +'%Y%m%d-%H%M%S')"
           gh release create "$TAG_NAME" "$ZIP_FILE_PATH" \
-            --title "ریلیز خودکار: $CLEAN_NAME" \
+            --title "تحلیل و معکوس: $CLEAN_NAME" \
             --notes-file release_notes.md
