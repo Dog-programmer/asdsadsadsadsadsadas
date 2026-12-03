@@ -1,0 +1,51 @@
+name: Delete All Workflow Runs
+
+on:
+  workflow_dispatch: # اجرای دستی از بخش Actions
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  delete-runs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: حذف تمام اجراهای گذشته
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            
+            // دریافت لیست تمام اجراها
+            const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              owner: owner,
+              repo: repo,
+              per_page: 100,
+            });
+
+            console.log(`تعداد ${runs.length} اجرا پیدا شد.`);
+
+            for (const run of runs) {
+              // حذف همه اجراها به جز ران فعلی که در حال پردازش است
+              if (run.id !== context.runId) {
+                try {
+                  await github.rest.actions.deleteWorkflowRun({
+                    owner: owner,
+                    repo: repo,
+                    run_id: run.id,
+                  });
+                  console.log(`✓ اجرای ${run.id} با موفقیت پاک شد.`);
+                } catch (error) {
+                  console.error(`خطا در حذف اجرای ${run.id}:`, error.message);
+                }
+              }
+            }
+
+      - name: اطلاع‌رسانی در مورد ران فعلی
+        run: |
+          echo "---------------------------------------------------"
+          echo "تمام ران‌های قبلی با موفقیت پاک شدند."
+          echo "گیت‌هاب اجازه نمی‌دهد اکشنی که در حال اجراست خودش را پاک کند."
+          echo "بعد از پایان این اجرا، فقط همین یک مورد باقی می‌ماند که در صورت تمایل با یک کلیک می‌توانید حذفش کنید."
+          echo "---------------------------------------------------"
