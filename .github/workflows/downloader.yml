@@ -1,1 +1,186 @@
+name: دانلودر پرسرعت و انتشار در گیت‌هاب ریلیس
 
+on:
+  workflow_dispatch:
+    inputs:
+      file_url:
+        description: 'لینک مستقیم دانلود فایل (Direct Download URL)'
+        required: true
+        type: string
+      part_size_mb:
+        description: 'حجم هر پارت به مگابایت (پیش‌فرض 500 مگابایت)'
+        required: false
+        default: '500'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download_and_release:
+    name: اجرای فرایند دانلود، پردازش و انتشار در Releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 300 # ۵ ساعت زمان مجاز اجرا
+
+    steps:
+      - name: بررسی امنیت و احراز هویت مالک ریپازیتوری
+        run: |
+          echo "کاربر درخواست‌کننده: ${{ github.actor }}"
+          echo "مالک ریپازیتوری: ${{ github.repository_owner }}"
+          if [ "${{ github.actor }}" != "${{ github.repository_owner }}" ]; then
+            echo "::error::دسترسی غیرمجاز! فقط مالک ریپازیتوری اجازه اجرای این پروژه را دارد."
+            exit 1
+          fi
+          echo "احراز هویت با موفقیت تأیید شد."
+
+      - name: دریافت مخزن
+        uses: actions/checkout@v4
+
+      - name: آزادسازی فضای ذخیره‌سازی سرور
+        run: |
+          echo "در حال بهینه‌سازی دیسک برای پشتیبانی از فایل‌های تا ۱۰ گیگابایت..."
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      - name: نصب ابزارهای مورد نیاز
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 p7zip-full
+
+      - name: دانلود پرسرعت با تمام پهنای باند اکشنز (Aria2)
+        run: |
+          mkdir -p downloads
+          echo "شروع دانلود با ۱۶ اتصال همزمان..."
+          aria2c \
+            --allow-overwrite=true \
+            --auto-file-renaming=false \
+            --content-disposition=true \
+            --max-connection-per-server=16 \
+            --split=16 \
+            --min-split-size=1M \
+            --file-allocation=none \
+            --summary-interval=2 \
+            --dir=downloads \
+            "${{ github.event.inputs.file_url }}"
+
+      - name: پردازش فایل، زیپ‌سازی و پارت‌بندی (پایتون)
+        env:
+          PART_SIZE_MB: ${{ github.event.inputs.part_size_mb }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          import sys
+          import shutil
+          import subprocess
+
+          download_dir = "downloads"
+          upload_dir = "upload"
+          temp_dir = "temp_process"
+
+          os.makedirs(upload_dir, exist_ok=True)
+          os.makedirs(temp_dir, exist_ok=True)
+
+          part_size_mb = int(os.environ.get("PART_SIZE_MB", "500").strip() or 500)
+          if part_size_mb > 2000:
+              print("حداکثر سقف مجاز هر فایل در ریلیس ۲۰۰۰ مگابایت است. روی ۲۰۰۰ تنظیم شد.")
+              part_size_mb = 2000
+
+          part_size_bytes = part_size_mb * 1024 * 1024
+          max_single_asset = 2000 * 1024 * 1024
+
+          files = [f for f in os.listdir(download_dir) if not f.endswith(".aria2") and os.path.isfile(os.path.join(download_dir, f))]
+          if not files:
+              print("❌ فایلی در پوشه دانلود یافت نشد!")
+              sys.exit(1)
+
+          filename = files[0]
+          filepath = os.path.join(download_dir, filename)
+          filesize = os.path.getsize(filepath)
+          filesize_mb = filesize / (1024 * 1024)
+          filesize_gb = filesize / (1024 * 1024 * 1024)
+
+          print(f"📁 نام فایل: {filename}")
+          print(f"📊 حجم کل: {filesize_mb:.2f} مگابایت ({filesize_gb:.2f} گیگابایت)")
+
+          is_zip = filename.lower().endswith(".zip")
+
+          if is_zip:
+              print("🔍 نوع فایل: ZIP است (نیازی به پوشه‌بندی ندارد).")
+              if filesize <= part_size_bytes and filesize <= max_single_asset:
+                  print("✅ حجم مجاز است؛ فایل به صورت مستقیم آماده شد.")
+                  shutil.move(filepath, os.path.join(upload_dir, filename))
+              else:
+                  print(f"✂️ حجم فایل بالاست؛ در حال پارت‌بندی به قطعات {part_size_mb} مگابایتی...")
+                  archive_target = os.path.join(upload_dir, f"{filename}.7z")
+                  cmd = ["7z", "a", f"-v{part_size_mb}m", "-mx=0", archive_target, filepath]
+                  subprocess.run(cmd, check=True)
+                  os.remove(filepath)
+          else:
+              print("🔍 نوع فایل: غیرزیپ است. در حال ایجاد پوشه و زیپ کردن...")
+              base_name = os.path.splitext(filename)[0] or "archive"
+              folder_path = os.path.join(temp_dir, base_name)
+              os.makedirs(folder_path, exist_ok=True)
+              shutil.move(filepath, os.path.join(folder_path, filename))
+
+              if filesize <= part_size_bytes and filesize <= max_single_asset:
+                  print(f"📦 در حال ایجاد فایل زیپ واحد ({base_name}.zip)...")
+                  zip_out = os.path.join(upload_dir, f"{base_name}.zip")
+                  cmd = ["7z", "a", "-tzip", "-mx=0", os.path.abspath(zip_out), base_name]
+                  subprocess.run(cmd, cwd=temp_dir, check=True)
+              else:
+                  print(f"✂️ در حال ایجاد پارت‌های زیپ {part_size_mb} مگابایتی برای WinRAR...")
+                  archive_out = os.path.join(upload_dir, f"{base_name}.zip.7z")
+                  cmd = ["7z", "a", f"-v{part_size_mb}m", "-mx=0", os.path.abspath(archive_out), base_name]
+                  subprocess.run(cmd, cwd=temp_dir, check=True)
+
+              shutil.rmtree(folder_path, ignore_errors=True)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"DOWNLOADED_NAME={filename}\n")
+              env_file.write(f"FILE_SIZE_MB={filesize_mb:.2f}\n")
+              env_file.write(f"FILE_SIZE_GB={filesize_gb:.2f}\n")
+
+          print("\n📋 لیست فایل‌های آماده برای ریلیس:")
+          for out_f in sorted(os.listdir(upload_dir)):
+              s_mb = os.path.getsize(os.path.join(upload_dir, out_f)) / (1024 * 1024)
+              print(f" 🔹 {out_f} ({s_mb:.2f} MB)")
+          EOF
+
+      - name: آپلود و انتشار مستقیم در GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="release-$(date +'%Y%m%d-%H%M%S')"
+          RELEASE_TITLE="دانلود فایل: $DOWNLOADED_NAME ($FILE_SIZE_MB مگابایت)"
+
+          # تولید فایل توضیحات ریلیس به صورت ایمن و بدون خطای متنی
+          cat << 'EOF' > release_notes.md
+          ### 📦 اطلاعات فایل آپلود شده
+          - نام فایل اصلی: $DOWNLOADED_NAME
+          - حجم فایل: $FILE_SIZE_MB مگابایت ($FILE_SIZE_GB گیگابایت)
+          - راهنما: در صورتی که فایل چند پارت است، همه پارت‌ها را دانلود کرده و با نرم‌افزار WinRAR پارت اول (.001) را Extract کنید.
+          EOF
+
+          echo "در حال آپلود در بخش Releases گیت‌هاب..."
+          gh release create "$TAG_NAME" upload/* \
+            --title "$RELEASE_TITLE" \
+            --notes-file release_notes.md
+
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/$TAG_NAME"
+          echo "RELEASE_URL=$RELEASE_URL" >> $GITHUB_ENV
+
+          # ثبت خلاصه کار در تب اصلی اکشنز
+          echo "## 🚀 فایل با موفقیت دانلود و در ریلیس ذخیره شد!" >> $GITHUB_STEP_SUMMARY
+          echo "- **نام فایل:** $DOWNLOADED_NAME" >> $GITHUB_STEP_SUMMARY
+          echo "- **حجم:** $FILE_SIZE_MB MB" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📥 [برای مشاهده و دانلود فایل از ریلیس اینجا کلیک کنید]($RELEASE_URL)" >> $GITHUB_STEP_SUMMARY
+
+      - name: پایان موفقیت‌آمیز عملیات
+        run: |
+          echo "عملیات با موفقیت به پایان رسید و فایل‌ها ذخیره شدند."
+          echo "آدرس ریلیس: ${{ env.RELEASE_URL }}"
